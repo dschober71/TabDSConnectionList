@@ -88,13 +88,20 @@ replace:
 
   # --- SAP HANA ---
   # SAP HANA default port: 3<instance>15, e.g. 30015 for instance 00
+  # NOTE: new_database_name is left "" because the Tableau REST API connection
+  # endpoint does not expose dbName as an updatable field for any tested connection
+  # type (it never appears in GET /connections responses). Sending it returns a
+  # 400 error. The typical customer requirement to change "Port und Name" refers
+  # to the server hostname and port — not the HANA tenant database name.
+  # Leave new_database_name "" unless you confirm it is accepted against a live
+  # HANA datasource in your specific environment first.
   saphana:
     new_server_address: "NEW_HANA_HOST"
     new_server_port: "30015"      # SAP HANA: 3<instance>15, e.g. 30015 for instance 00
-    new_database_name: "SYSTEMDB" # SYSTEMDB or your tenant database name
+    new_database_name: ""         # Leave "" – dbName not updatable via connection API
     new_db_username: ""           # Leave "" to keep existing username
     new_db_password: ""           # Leave "" to keep existing password (not sent to API)
-    embed_password: true
+    embed_password: ~             # Use null (~) to leave embedPassword unchanged
 
   # --- PostgreSQL ---
   # NOTE: The Tableau REST API does NOT support updating dbName for postgres
