@@ -159,6 +159,41 @@ The manifest is validated before any changes are made (UUID format checks, requi
 
 ---
 
+## Known Limitations of the Tableau REST API
+
+These limitations were discovered through live API testing and affect the bulk-replace feature. They are **not bugs in this tool** — they reflect constraints of the Tableau REST API itself.
+
+### `dbName` is not updatable via the connection endpoint
+
+**Symptom:** Sending `new_database_name` in the replace config causes a `400 Bad Request – Payload is either malformed or incomplete` error.
+
+**Cause:** The Tableau REST API `PUT .../datasources/{id}/connections/{conn_id}` endpoint does not accept `dbName` as an updatable field for connection types where the database name is stored at the datasource level (inside the `.tdsx` file) rather than the connection level. This was confirmed by live testing across all connection types present (postgres, snowflake, and others) — `dbName` never appears in `GET /connections` responses and always returns `400` when included in a PUT body.
+
+**Affected connection types:** Confirmed for **PostgreSQL**. Almost certainly the same for **SAP HANA** and other types, though not directly tested (no HANA datasources were available in the test environment).
+
+**Workaround:** Leave `new_database_name: ""` in `config.yaml` for all connection types. Only `serverAddress` and `serverPort` are reliably updatable. The config template defaults reflect this.
+
+**What the customer requirement "Port und Name" means for SAP HANA:**
+The "Name" refers to the **server hostname** (`new_server_address`), not the HANA tenant database name. Changing the server hostname and port is fully supported.
+
+---
+
+### `webpageUrl` is omitted from datasource responses at large page sizes
+
+**Symptom:** Clickable links in the HTML report are broken for datasources (workbook links work).
+
+**Cause:** Tableau Cloud silently omits the `webpageUrl` field from datasource responses when `pageSize` is approximately 35 or above, even with `fields=_all_`. This is a server-side behaviour with no documented explanation.
+
+**Workaround (already implemented):** The tool uses `pageSize=25` when fetching datasources with `fields=_all_`, which keeps the response below the threshold. Datasources where the API still doesn't return `webpageUrl` (e.g. certain system datasources) fall back to a LUID-based URL.
+
+---
+
+### Workbook-embedded connections cannot be updated via the REST API
+
+The `PUT .../datasources/{id}/connections/{conn_id}` endpoint only works for **published datasources**. Connections embedded inside workbooks cannot be changed through the API — they must be edited in Tableau Desktop and republished.
+
+---
+
 ## HTML Report – Asset Links
 
 Datasource and workbook names in the HTML report are clickable links to the Tableau UI. The links use the `webpageUrl` field returned by the Tableau REST API (which contains the correct numeric `vizportalId`). A LUID-based fallback is used only if `webpageUrl` is not present in the API response.

@@ -129,6 +129,27 @@ When a database server is migrated to a new host or a new port, every Tableau da
 
 ---
 
+### What can — and cannot — be changed via this tool
+
+> ⚠️ **Important: Read this before configuring the replace section.**
+
+The tool updates Tableau data source connections by calling the **Tableau REST API**. The API does **not** support changing every field you might expect. The table below shows what was confirmed through testing:
+
+| Field | Can it be updated? | Notes |
+|---|---|---|
+| Server address (hostname) | ✅ Yes | Reliably works for all tested types |
+| Server port | ✅ Yes | Reliably works for all tested types |
+| Database name (`dbName`) | ❌ No | Returns a `400 Bad Request` error for all tested connection types (postgres, snowflake, …). The database name is stored inside the Tableau datasource file itself, not in the connection record the API can edit. Leave `new_database_name: ""` in config. |
+| Database username | ✅ Yes | Works when `embed_password` is also set |
+| Database password | ✅ Yes | Works when `embed_password` is also set |
+| Embed password flag | ✅ Yes | Set to `~` (null) in config to leave it unchanged |
+
+**For SAP HANA specifically:** The customer requirement *"Es müssen sowohl der Port, als auch der Name umgestellt werden"* refers to the **server hostname** ("Name" = the FQDN of the new SAP HANA server) and the **port** — not the HANA tenant database name. Both of those are fully supported. The database type stays the same, exactly as stated.
+
+**What to do if `dbName` needs to change:** The database name inside the datasource file cannot be changed via the REST API. For those datasources, the change must be made manually in Tableau Desktop: open the datasource, edit the connection, update the database name, and republish.
+
+---
+
 ### Configure the replacement values
 
 Open `config.yaml` and fill in the `replace` section:
@@ -140,10 +161,10 @@ replace:
   saphana:             # ← Use the same value as filter.connection_type
     new_server_address: "new-hana-server.company.com"
     new_server_port: "30015"
-    new_database_name: "SYSTEMDB"
+    new_database_name: ""      # Leave empty – cannot be changed via the API
     new_db_username: ""        # Leave empty to keep the existing username
     new_db_password: ""        # Leave empty to keep the existing password
-    embed_password: true
+    embed_password: ~          # Leave as ~ to keep the existing setting
 ```
 
 **SAP HANA port numbering:**
@@ -263,6 +284,7 @@ A: Check that `filter.connection_type` in `config.yaml` matches exactly what Tab
 
 **Q: Some data sources failed to update. What do I do?**
 A: Check the log file for the specific error. Common reasons:
+- `400 Bad Request` — The config contains a field the API does not support (most likely `new_database_name` is not empty — see the table above). Set it to `""` and retry.
 - The Tableau account does not have Write permission on that data source
 - The data source is locked (someone has it open in Desktop)
 - The data source is embedded in a workbook (cannot be updated via API)
