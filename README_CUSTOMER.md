@@ -4,6 +4,10 @@
 
 ---
 
+> ⚠️ **Disclaimer:** This tool is provided **as-is**, with no warranty of any kind. Testing was limited and may not cover every Tableau environment or configuration. **Always create and verify a backup of your datasources before running any replacement operation.** Always test on a non-production environment first. **Know what you are doing before you proceed.**
+
+---
+
 ## What does this tool do?
 
 This tool connects to your Tableau Server or Tableau Cloud environment and does two things:
@@ -233,6 +237,8 @@ The backup folder contains:
 | `python tableau_connection_inventory.py --dry-run` | Test connectivity only, no report |
 | `python tableau_connection_inventory.py --verbose` | Show detailed debug output |
 | `python tableau_connection_inventory.py --replace` | Run bulk connection replacement |
+| `python tableau_connection_inventory.py --replace --backup-mode json` | Replace – save JSON backup only (no file download) |
+| `python tableau_connection_inventory.py --replace --backup-mode full` | Replace – save JSON backup and download each datasource file |
 | `python tableau_connection_inventory.py --config other.yaml` | Use a different config file |
 
 ---

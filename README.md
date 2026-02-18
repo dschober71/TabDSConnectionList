@@ -1,8 +1,16 @@
-# Tableau Connection Inventory
+# Tableau Connection Inventory – Developer Reference
+
+> **For non-technical users and Tableau administrators:** see [README_CUSTOMER.md](README_CUSTOMER.md) for a plain-language guide with step-by-step instructions.
+
+---
+
+> ⚠️ **Disclaimer:** This tool is provided **as-is**. Testing was limited to a specific Tableau Cloud environment and a small number of datasource types. There is **no warranty** of any kind. Always have a verified backup of your datasources before running any replacement operation, and always test on a non-production environment first. **Use at your own risk. Know what you are doing.**
+
+---
 
 A Python tool that inventories all database connections across published data sources and workbooks on a Tableau Server or Tableau Cloud site, and generates an HTML + CSV report.
 
-A **Phase 2** update mode lets you bulk-update connection strings on published data sources via the same REST API.
+A **Phase 2** bulk-replace mode lets you safely update connection strings on published data sources via the Tableau REST API, with an automatic backup step and an interactive confirmation flow.
 
 ---
 
@@ -13,7 +21,7 @@ A **Phase 2** update mode lets you bulk-update connection strings on published d
 - Filters connections by type (e.g. `postgres`, `saphana`, `sqlserver`, …)
 - Generates a self-contained, interactive **HTML report** with:
   - Summary cards and breakdown tables (by server, database, project)
-  - Sortable, searchable connection table
+  - Sortable, searchable connection table with **clickable asset links** (uses `webpageUrl` from the REST API for correct Tableau UI URLs)
   - Group-by selector
   - In-browser CSV export and print support
 - Exports a plain **CSV** file
@@ -21,7 +29,13 @@ A **Phase 2** update mode lets you bulk-update connection strings on published d
 - `--dry-run` mode to verify connectivity without generating output
 - `--verbose` flag for DEBUG-level logging
 - Retry logic with exponential back-off for rate-limited requests
-- **Phase 2**: bulk-update connections from a YAML manifest
+- **Phase 2**: safe bulk-replace flow with:
+  - Automatic backup (JSON snapshot + optional `.tdsx` download, controlled by `--backup-mode`)
+  - Bold safety warning banner
+  - Interactive single-datasource test step
+  - Two-step confirmation (`yes/NO` + exact `CONFIRM`)
+  - Post-replace HTML report
+- **Legacy manifest mode** (`--update-connections`) with full manifest validation
 
 ---
 
@@ -29,6 +43,7 @@ A **Phase 2** update mode lets you bulk-update connection strings on published d
 
 - Python 3.9+
 - Tableau Server 2021.1+ or Tableau Cloud
+- `requests>=2.31.0`, `PyYAML>=6.0.1`
 
 ---
 
@@ -46,15 +61,15 @@ source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
 # 4. Copy and edit the configuration file
-cp config.yaml my_config.yaml
-# Edit my_config.yaml with your server URL, credentials, and filter settings
+cp config.yaml.template config.yaml
+# Edit config.yaml with your server URL, credentials, and filter settings
 ```
 
 ---
 
 ## Configuration
 
-All settings live in `config.yaml`.  Key sections:
+All settings live in `config.yaml`. Key sections:
 
 | Section | Key | Description |
 |---|---|---|
@@ -68,8 +83,13 @@ All settings live in `config.yaml`.  Key sections:
 | `output` | `html_file` | Path for the HTML report |
 | `output` | `csv_file` | Path for the CSV export; `""` to skip |
 | `output` | `log_file` | Path for log file; `""` for console only |
+| `replace` | `enabled` | Safety gate – must be `true` before `--replace` does anything |
+| `replace` | `saphana` / `postgres` | Per-type replacement values |
+| `backup` | `enabled` | Enable automatic backup before replacing |
+| `backup` | `backup_dir` | Local folder for backup output |
+| `backup` | `download_tdsx` | Download `.tdsx` per datasource (overridden by `--backup-mode`) |
 
-**Do not commit credentials.**  Use environment variable substitution or a secrets manager in CI/CD pipelines.
+**Do not commit credentials.** `config.yaml` is in `.gitignore`. Use environment variable substitution or a secrets manager in CI/CD pipelines.
 
 ---
 
@@ -89,19 +109,39 @@ python tableau_connection_inventory.py --config my_config.yaml
 
 # Enable verbose/debug output
 python tableau_connection_inventory.py --verbose
-
-# All flags combined
-python tableau_connection_inventory.py --config my_config.yaml --verbose
 ```
 
-Output files (paths set in config):
+Output files (paths configurable in `config.yaml`):
 - `tableau_connections_report.html` – interactive HTML report
 - `tableau_connections_report.csv` – flat CSV for spreadsheet use
 - `connection_inventory.log` – timestamped log file
 
-### Phase 2 – Update Connections
+### Phase 2 – Bulk Replace
 
-Create a `connections_update.yaml` manifest listing the changes to apply:
+Set `replace.enabled: true` and the appropriate `replace.<type>` block in `config.yaml`, then:
+
+```bash
+# Run replacement (backup defaults taken from config.yaml)
+python tableau_connection_inventory.py --replace
+
+# JSON-only backup (no .tdsx download – faster, less disk space)
+python tableau_connection_inventory.py --replace --backup-mode json
+
+# Full backup: JSON snapshot + .tdsx file per datasource
+python tableau_connection_inventory.py --replace --backup-mode full
+```
+
+`--backup-mode` overrides `backup.download_tdsx` from `config.yaml` at runtime.
+
+### Legacy Manifest Mode
+
+For targeted, connection-by-connection updates (requires datasource/connection IDs from the inventory report):
+
+```bash
+python tableau_connection_inventory.py --update-connections connections_update.yaml
+```
+
+Manifest format (`connections_update.yaml`):
 
 ```yaml
 updates:
@@ -113,19 +153,15 @@ updates:
     db_username: "svc_tableau"
     # db_password: "s3cr3t"    # optional; only include if changing password
     embed_password: true
-
-  - datasource_id: "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
-    connection_id:  "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
-    server_address: "another-host.company.com"
 ```
 
-Only include the fields you want to change.  Then run:
+The manifest is validated before any changes are made (UUID format checks, required fields, known keys, type checks).
 
-```bash
-python tableau_connection_inventory.py --update-connections connections_update.yaml
-```
+---
 
-> **Tip:** Run the Phase 1 inventory first to get the `datasource_id` and `connection_id` values from the HTML report or CSV export.
+## HTML Report – Asset Links
+
+Datasource and workbook names in the HTML report are clickable links to the Tableau UI. The links use the `webpageUrl` field returned by the Tableau REST API (which contains the correct numeric `vizportalId`). A LUID-based fallback is used only if `webpageUrl` is not present in the API response.
 
 ---
 
@@ -143,8 +179,9 @@ python tableau_connection_inventory.py --update-connections connections_update.y
 | `401 Unauthorized` | Check `token_name`, `token_secret`, or username/password |
 | `403 Forbidden` on datasources | Your account needs at least Viewer access; Site Admin for all datasources |
 | Empty report, 0 connections | Connection type filter may not match; try `connection_type: ""` to see all |
-| `SSLError` | Add `verify: false` in code or export `REQUESTS_CA_BUNDLE` pointing to your CA bundle |
+| `SSLError` | Export `REQUESTS_CA_BUNDLE` pointing to your CA bundle |
 | Rate limit (429) | Increase `retry_backoff_seconds` and `max_retries` in config |
+| Links in HTML report open wrong page | Ensure your Tableau API returns `webpageUrl`; check Tableau Server version |
 
 ---
 
@@ -153,10 +190,11 @@ python tableau_connection_inventory.py --update-connections connections_update.y
 ```
 .
 ├── tableau_connection_inventory.py   # Main script
-├── config.yaml                       # Configuration (edit before running)
-├── connections_update.yaml           # Phase 2 update manifest (create as needed)
+├── config.yaml.template              # Configuration template (commit this)
+├── config.yaml                       # Your local config (gitignored – never commit)
 ├── requirements.txt                  # Python dependencies
-└── README.md                         # This file
+├── README.md                         # This file (developer reference)
+└── README_CUSTOMER.md                # Non-technical user guide
 ```
 
 ---

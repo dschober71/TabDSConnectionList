@@ -27,6 +27,12 @@ python tableau_connection_inventory.py --config config.yaml --verbose
 # Phase 2 – bulk replace connection strings (replace.enabled must be true in config)
 python tableau_connection_inventory.py --config config.yaml --replace
 
+# Phase 2 with backup-mode override: JSON only (no .tdsx download)
+python tableau_connection_inventory.py --config config.yaml --replace --backup-mode json
+
+# Phase 2 with backup-mode override: JSON + .tdsx file download
+python tableau_connection_inventory.py --config config.yaml --replace --backup-mode full
+
 # Phase 2 legacy manifest-based update
 python tableau_connection_inventory.py --config config.yaml --update-connections connections_update.yaml
 """
@@ -73,6 +79,11 @@ class ConnectionRecord:
     # Only set for workbook-embedded connections
     workbook_id: str = ""
     workbook_name: str = ""
+
+    # Direct Tableau UI URLs from the REST API (webpageUrl field)
+    # These use the numeric vizportalId and are ready-to-use – do not reconstruct from LUID.
+    webpage_url: str = ""           # URL for the datasource page
+    workbook_webpage_url: str = ""  # URL for the parent workbook page (workbook_embedded only)
 
 
 @dataclass
@@ -578,11 +589,12 @@ def collect_connections(
     # ---- Published datasources ----
     datasources = client.get_all_datasources()
     for ds in datasources:
-        ds_id   = ds.get("id", "")
-        ds_name = ds.get("name", "")
-        project = _extract_project(ds)
-        owner   = _extract_owner(ds)
-        updated = _extract_updated(ds)
+        ds_id          = ds.get("id", "")
+        ds_name        = ds.get("name", "")
+        ds_webpage_url = ds.get("webpageUrl", "")
+        project        = _extract_project(ds)
+        owner          = _extract_owner(ds)
+        updated        = _extract_updated(ds)
 
         try:
             connections = client.get_datasource_connections(ds_id)
@@ -612,16 +624,18 @@ def collect_connections(
                 project_name=project,
                 owner_name=owner,
                 last_updated=updated,
+                webpage_url=ds_webpage_url,
             ))
 
     # ---- Workbook embedded connections ----
     workbooks = client.get_all_workbooks()
     for wb in workbooks:
-        wb_id   = wb.get("id", "")
-        wb_name = wb.get("name", "")
-        project = _extract_project(wb)
-        owner   = _extract_owner(wb)
-        updated = _extract_updated(wb)
+        wb_id          = wb.get("id", "")
+        wb_name        = wb.get("name", "")
+        wb_webpage_url = wb.get("webpageUrl", "")
+        project        = _extract_project(wb)
+        owner          = _extract_owner(wb)
+        updated        = _extract_updated(wb)
 
         try:
             connections = client.get_workbook_connections(wb_id)
@@ -654,6 +668,7 @@ def collect_connections(
                 last_updated=updated,
                 workbook_id=wb_id,
                 workbook_name=wb_name,
+                workbook_webpage_url=wb_webpage_url,
             ))
 
     logger.info("Total matching connections found: %d", len(records))
@@ -663,6 +678,105 @@ def collect_connections(
 # ---------------------------------------------------------------------------
 # Legacy manifest-based update (--update-connections)
 # ---------------------------------------------------------------------------
+
+_UUID_RE = __import__("re").compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    __import__("re").IGNORECASE,
+)
+
+_MANIFEST_KNOWN_KEYS = frozenset({
+    "datasource_id", "connection_id",
+    "server_address", "server_port", "database_name",
+    "db_username", "db_password", "embed_password",
+})
+
+_MANIFEST_UPDATABLE_KEYS = frozenset({
+    "server_address", "server_port", "database_name",
+    "db_username", "db_password", "embed_password",
+})
+
+
+def _validate_manifest(updates: List[Dict[str, Any]], logger: logging.Logger) -> bool:
+    """Validate all entries in a connections_update.yaml manifest.
+
+    Checks performed per entry:
+    - ``datasource_id`` and ``connection_id`` are present and look like UUIDs.
+    - At least one updatable field (server_address, server_port, …) is supplied.
+    - No unknown keys are present (warns but does not abort).
+    - ``server_port`` is numeric when supplied.
+    - ``embed_password`` is boolean when supplied.
+
+    Args:
+        updates: List of update-entry dicts from the manifest.
+        logger:  Logger instance.
+
+    Returns:
+        True if all entries pass validation; False if any hard error was found.
+    """
+    ok = True
+    for i, entry in enumerate(updates, start=1):
+        prefix = f"Manifest entry {i}"
+
+        # --- Required ID fields ---
+        ds_id   = str(entry.get("datasource_id", "")).strip()
+        conn_id = str(entry.get("connection_id",  "")).strip()
+
+        if not ds_id:
+            logger.error("%s: 'datasource_id' is missing.", prefix)
+            ok = False
+        elif not _UUID_RE.match(ds_id):
+            logger.error(
+                "%s: 'datasource_id' does not look like a UUID: %s", prefix, ds_id
+            )
+            ok = False
+
+        if not conn_id:
+            logger.error("%s: 'connection_id' is missing.", prefix)
+            ok = False
+        elif not _UUID_RE.match(conn_id):
+            logger.error(
+                "%s: 'connection_id' does not look like a UUID: %s", prefix, conn_id
+            )
+            ok = False
+
+        # --- At least one change field must be present ---
+        present_updatable = _MANIFEST_UPDATABLE_KEYS.intersection(entry.keys())
+        if not present_updatable:
+            logger.error(
+                "%s: No updatable fields found. "
+                "Supply at least one of: %s",
+                prefix, ", ".join(sorted(_MANIFEST_UPDATABLE_KEYS)),
+            )
+            ok = False
+
+        # --- Unknown keys ---
+        unknown = set(entry.keys()) - _MANIFEST_KNOWN_KEYS
+        if unknown:
+            logger.warning(
+                "%s: Unknown key(s) will be ignored: %s",
+                prefix, ", ".join(sorted(unknown)),
+            )
+
+        # --- Type checks ---
+        if "server_port" in entry:
+            try:
+                int(entry["server_port"])
+            except (TypeError, ValueError):
+                logger.error(
+                    "%s: 'server_port' must be a number, got: %r",
+                    prefix, entry["server_port"],
+                )
+                ok = False
+
+        if "embed_password" in entry and not isinstance(entry["embed_password"], bool):
+            logger.error(
+                "%s: 'embed_password' must be true or false, got: %r",
+                prefix, entry["embed_password"],
+            )
+            ok = False
+
+    return ok
+
 
 def run_update(client: TableauClient, manifest_path: str, logger: logging.Logger) -> None:
     """Apply connection changes defined in a YAML manifest file (legacy mode).
@@ -689,12 +803,29 @@ def run_update(client: TableauClient, manifest_path: str, logger: logging.Logger
         sys.exit(f"[ERROR] Update manifest not found: {manifest_path}")
 
     with path.open("r", encoding="utf-8") as fh:
-        manifest = yaml.safe_load(fh)
+        try:
+            manifest = yaml.safe_load(fh)
+        except yaml.YAMLError as exc:
+            sys.exit(f"[ERROR] Failed to parse manifest YAML: {exc}")
+
+    if not isinstance(manifest, dict):
+        sys.exit("[ERROR] Manifest file must be a YAML mapping with an 'updates' key.")
 
     updates: List[Dict[str, Any]] = manifest.get("updates", [])
     if not updates:
         logger.warning("No updates defined in manifest. Nothing to do.")
         return
+
+    if not isinstance(updates, list):
+        sys.exit("[ERROR] 'updates' in manifest must be a list of entries.")
+
+    logger.info("Validating manifest (%d entries) …", len(updates))
+    if not _validate_manifest(updates, logger):
+        sys.exit(
+            "[ERROR] Manifest validation failed. "
+            "Fix the errors listed above and re-run."
+        )
+    logger.info("Manifest validation passed.")
 
     logger.info("Processing %d connection update(s) …", len(updates))
     success = 0
@@ -1538,12 +1669,23 @@ def _table_rows(
             else '<span class="pw-no">No</span>'
         )
 
-        # Asset name – linked to datasource page
-        ds_url    = _asset_url(server_url, site_id, r.asset_type, r.asset_id, r.workbook_id)
-        asset_link = f'<a class="asset-link" href="{_esc(ds_url)}" target="_blank">{_esc(r.asset_name)}</a>'
+        # Asset name – linked to datasource/workbook page using the webpageUrl from the REST API.
+        # webpageUrl contains the correct Tableau UI URL with the numeric vizportalId.
+        # Falls back to a constructed URL only when webpageUrl was not returned by the API.
+        if r.webpage_url:
+            asset_link = f'<a class="asset-link" href="{_esc(r.webpage_url)}" target="_blank">{_esc(r.asset_name)}</a>'
+        elif r.workbook_webpage_url and r.asset_type == "workbook_embedded":
+            # No datasource-level URL available; link to the parent workbook instead
+            asset_link = f'<a class="asset-link" href="{_esc(r.workbook_webpage_url)}" target="_blank">{_esc(r.asset_name)}</a>'
+        else:
+            # Last-resort fallback using LUID-based URL (may not resolve to a valid page)
+            fallback_url = _asset_url(server_url, site_id, r.asset_type, r.asset_id, r.workbook_id)
+            asset_link   = f'<a class="asset-link" href="{_esc(fallback_url)}" target="_blank">{_esc(r.asset_name)}</a>'
 
         # Workbook name – linked to workbook page (if present)
-        if r.workbook_name and r.workbook_id:
+        if r.workbook_name and r.workbook_webpage_url:
+            wb_cell = f'<a class="asset-link" href="{_esc(r.workbook_webpage_url)}" target="_blank">{_esc(r.workbook_name)}</a>'
+        elif r.workbook_name and r.workbook_id:
             wb_url  = _asset_url(server_url, site_id, "workbook_embedded", r.asset_id, r.workbook_id)
             wb_cell = f'<a class="asset-link" href="{_esc(wb_url)}" target="_blank">{_esc(r.workbook_name)}</a>'
         else:
@@ -1653,6 +1795,18 @@ def parse_args() -> argparse.Namespace:
         metavar="MANIFEST",
         help="Legacy: Path to a YAML manifest of connection updates to apply.",
     )
+    parser.add_argument(
+        "--backup-mode",
+        choices=["json", "full"],
+        default=None,
+        metavar="MODE",
+        help=(
+            "Override backup behaviour for --replace runs: "
+            "'json' = JSON metadata snapshot only; "
+            "'full' = JSON snapshot + .tdsx file download for every matched datasource "
+            "(default: read from backup section in config.yaml)."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -1662,12 +1816,22 @@ def main() -> None:
     config = load_config(args.config)
     logger = setup_logging(config.log_level, config.log_file, args.verbose)
 
+    # Apply --backup-mode CLI override (takes precedence over config.yaml backup settings)
+    if getattr(args, "backup_mode", None) == "json":
+        config.backup_download_tdsx = False
+        config.backup_json_snapshot  = True
+    elif getattr(args, "backup_mode", None) == "full":
+        config.backup_download_tdsx = True
+        config.backup_json_snapshot  = True
+
     logger.info("=" * 60)
     logger.info("Tableau Connection Inventory starting")
     logger.info(
         "Config: %s | Dry-run: %s | Replace: %s | Verbose: %s",
         args.config, args.dry_run, args.replace, args.verbose,
     )
+    if getattr(args, "backup_mode", None):
+        logger.info("Backup mode override: %s", args.backup_mode)
     logger.info("=" * 60)
 
     if args.replace and not config.replace_enabled:
