@@ -392,20 +392,32 @@ class TableauClient:
     # Pagination helper
     # ------------------------------------------------------------------
 
-    def _paginate(self, endpoint: str, collection_key: str) -> Iterator[Dict[str, Any]]:
+    def _paginate(
+        self,
+        endpoint: str,
+        collection_key: str,
+        extra_params: Optional[Dict[str, str]] = None,
+        page_size_override: Optional[int] = None,
+    ) -> Iterator[Dict[str, Any]]:
         """Yield items from a paginated Tableau REST endpoint.
 
         Args:
-            endpoint:       API path relative to the base URL (starts with /).
-            collection_key: Top-level JSON key holding the list of items.
+            endpoint:           API path relative to the base URL (starts with /).
+            collection_key:     Top-level JSON key holding the list of items.
+            extra_params:       Optional additional query parameters merged into every request.
+            page_size_override: Override the default PAGE_SIZE for this request.
+                                Useful when the server silently omits fields at larger page sizes.
 
         Yields:
             Individual item dicts.
         """
+        page_size = page_size_override if page_size_override else self.PAGE_SIZE
         page = 1
         while True:
             url = f"{self._base}{endpoint}"
-            params = {"pageSize": self.PAGE_SIZE, "pageNumber": page}
+            params: Dict[str, Any] = {"pageSize": page_size, "pageNumber": page}
+            if extra_params:
+                params.update(extra_params)
             self.logger.debug("GET %s (page %d)", url, page)
             data = self._request("GET", url, params=params)
 
@@ -421,11 +433,11 @@ class TableauClient:
 
             yield from batch
 
-            pagination = data.get("pagination", {})
-            total      = int(pagination.get("totalAvailable", 0))
-            page_number = int(pagination.get("pageNumber", page))
-            page_size   = int(pagination.get("pageSize", self.PAGE_SIZE))
-            if page_number * page_size >= total:
+            pagination    = data.get("pagination", {})
+            total         = int(pagination.get("totalAvailable", 0))
+            page_number   = int(pagination.get("pageNumber", page))
+            resp_page_size = int(pagination.get("pageSize", page_size))
+            if page_number * resp_page_size >= total:
                 break
             page += 1
 
@@ -433,11 +445,28 @@ class TableauClient:
     # Datasource queries
     # ------------------------------------------------------------------
 
+    # Tableau Cloud silently drops webpageUrl from datasource responses when pageSize >= ~35.
+    # Using a smaller page size for the fields=_all_ request ensures webpageUrl is returned.
+    _DS_FIELDS_PAGE_SIZE = 25
+
     def get_all_datasources(self) -> List[Dict[str, Any]]:
-        """Return all published datasources on the site."""
+        """Return all published datasources on the site.
+
+        Requests ``fields=_all_`` so that the ``webpageUrl`` field (which contains
+        the correct Tableau UI URL with the numeric vizportalId) is included in the
+        response. Without this parameter, ``webpageUrl`` is omitted by the API.
+
+        Note: Tableau Cloud silently drops ``webpageUrl`` when ``pageSize`` is above ~30
+        even with ``fields=_all_``. A reduced page size is used here to work around this.
+        """
         self.logger.info("Fetching all published datasources …")
         endpoint = f"/sites/{self.site_id_internal}/datasources"
-        items = list(self._paginate(endpoint, "datasources"))
+        items = list(self._paginate(
+            endpoint,
+            "datasources",
+            extra_params={"fields": "_all_"},
+            page_size_override=self._DS_FIELDS_PAGE_SIZE,
+        ))
         self.logger.info("Found %d published datasource(s).", len(items))
         return items
 
