@@ -97,13 +97,18 @@ replace:
     embed_password: true
 
   # --- PostgreSQL ---
+  # NOTE: The Tableau REST API does NOT support updating dbName for postgres
+  # connections where the database is stored at the datasource level (not the
+  # connection level). Sending dbName in that case returns a 400 error. Only
+  # serverAddress and serverPort are reliably updatable for postgres connections.
+  # Leave new_database_name as "" unless you have confirmed it works in your env.
   postgres:
     new_server_address: "NEW_PG_HOST"
     new_server_port: "5432"
-    new_database_name: "NEW_DATABASE_NAME"
+    new_database_name: ""   # Leave "" – dbName not updatable for most postgres connections
     new_db_username: ""
     new_db_password: ""
-    embed_password: false
+    embed_password: ~       # Use null (~) to leave embedPassword unchanged
 
 # =============================================================================
 # Backup Settings

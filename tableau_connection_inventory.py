@@ -361,6 +361,19 @@ class TableauClient:
                 if resp.status_code == 401:
                     sys.exit(f"[ERROR] Authentication failed (401). Check credentials. URL: {url}")
 
+                if not resp.ok:
+                    # Log the full API error body before raising so failures are diagnosable
+                    try:
+                        err_body = resp.json()
+                        err_detail = err_body.get("error", {}).get("detail", "")
+                        err_code   = err_body.get("error", {}).get("code", "")
+                        self.logger.debug(
+                            "API error %d on %s %s – code=%s detail=%s",
+                            resp.status_code, method, url, err_code, err_detail,
+                        )
+                    except Exception:  # noqa: BLE001
+                        self.logger.debug("API error %d on %s %s (non-JSON body)", resp.status_code, method, url)
+
                 resp.raise_for_status()
 
                 if stream:
