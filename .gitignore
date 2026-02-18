@@ -1,0 +1,41 @@
+# =============================================================================
+# Tableau Connection Inventory – .gitignore
+# =============================================================================
+
+# ---- Credentials / local config (NEVER commit these) ----
+config.yaml
+connections_update.yaml
+*.env
+.env*
+secrets.*
+
+# ---- Generated report output ----
+*.html
+*.csv
+*.log
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+.venv/
+venv/
+env/
+ENV/
+*.egg-info/
+dist/
+build/
+.eggs/
+*.egg
+pip-wheel-metadata/
+
+# ---- IDEs ----
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db

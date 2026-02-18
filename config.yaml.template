@@ -1,0 +1,74 @@
+# =============================================================================
+# Tableau Connection Inventory – Configuration Template
+# =============================================================================
+# 1. Copy this file:   cp config.yaml.template config.yaml
+# 2. Fill in your values below.
+# 3. NEVER commit config.yaml to version control (it is in .gitignore).
+# =============================================================================
+
+tableau:
+  # Tableau Server or Tableau Cloud URL (no trailing slash)
+  # Examples:
+  #   Tableau Cloud:  "https://10ax.online.tableau.com"
+  #   Tableau Server: "https://tableau-server.company.com"
+  server_url: "https://YOUR_SERVER_OR_CLOUD_URL"
+
+  # Site ID (content URL)
+  #   Tableau Cloud:  use your site name, e.g. "mycompanysite"
+  #   Default site:   use empty string ""
+  site_id: "YOUR_SITE_ID"
+
+  # Authentication method: "token" (recommended) or "password"
+  auth_method: "token"
+
+  # --- Personal Access Token (auth_method: "token") ---
+  token_name: "YOUR_TOKEN_NAME"
+  token_secret: "YOUR_TOKEN_SECRET"
+
+  # --- Username / Password (auth_method: "password") ---
+  # Uncomment and fill in if using password authentication:
+  # username: "user@company.com"
+  # password: "your-password"
+
+  # Tableau REST API version
+  # 3.23 = Tableau Cloud / Server 2023.3+
+  # See: https://help.tableau.com/current/api/rest_api/en-us/REST/rest_api_concepts_versions.htm
+  api_version: "3.23"
+
+  # Request timeout in seconds
+  request_timeout: 30
+
+  # Retry settings for rate-limited / transient errors
+  max_retries: 3
+  retry_backoff_seconds: 2
+
+# =============================================================================
+# Connection Filter
+# =============================================================================
+filter:
+  # Connection type to include (case-insensitive match against connectionType field).
+  # Common values:
+  #   "postgres"   - PostgreSQL
+  #   "saphana"    - SAP HANA
+  #   "sqlserver"  - Microsoft SQL Server
+  #   "oracle"     - Oracle
+  #   "mysql"      - MySQL
+  #   "bigquery"   - Google BigQuery
+  #   ""           - empty string = include ALL connection types (no filter)
+  connection_type: "postgres"
+
+# =============================================================================
+# Output Settings
+# =============================================================================
+output:
+  # Path for the HTML inventory report
+  html_file: "tableau_connections_report.html"
+
+  # Path for the CSV export (set to "" to skip CSV output)
+  csv_file: "tableau_connections_report.csv"
+
+  # Path for the log file (set to "" to log to console only)
+  log_file: "connection_inventory.log"
+
+  # Log level: DEBUG | INFO | WARNING | ERROR
+  log_level: "INFO"

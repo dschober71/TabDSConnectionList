@@ -1,0 +1,8 @@
+# Tableau Connection Inventory – Python dependencies
+# Install with: pip install -r requirements.txt
+
+# HTTP client
+requests>=2.31.0
+
+# YAML config parsing
+PyYAML>=6.0.1
