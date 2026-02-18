@@ -6,21 +6,28 @@ Inventories database connections across all published data sources and workbooks
 on a Tableau Server or Tableau Cloud site, then produces an HTML (and optional CSV)
 report.
 
-Phase 2 (update) functionality is included via the --update-connections flag and
-a connections_update.yaml manifest file.
+Phase 2 (bulk replace) replaces connection strings on all matching published
+datasources using a safe, interactive flow:
+  1. Backup (JSON snapshot + .tdsx download)
+  2. Bold warning with safety checklist
+  3. Test replacement on ONE user-specified datasource
+  4. Two-step confirmation before applying to all
 
 Usage examples
 --------------
 # Dry-run – verify connectivity only
 python tableau_connection_inventory.py --config config.yaml --dry-run
 
-# Full inventory with verbose logging
-python tableau_connection_inventory.py --config config.yaml --verbose
-
-# Inventory + CSV export
+# Full inventory report
 python tableau_connection_inventory.py --config config.yaml
 
-# Phase 2 – update connections defined in an update manifest
+# Full inventory with verbose/debug logging
+python tableau_connection_inventory.py --config config.yaml --verbose
+
+# Phase 2 – bulk replace connection strings (replace.enabled must be true in config)
+python tableau_connection_inventory.py --config config.yaml --replace
+
+# Phase 2 legacy manifest-based update
 python tableau_connection_inventory.py --config config.yaml --update-connections connections_update.yaml
 """
 
@@ -30,13 +37,12 @@ import argparse
 import csv
 import json
 import logging
-import math
 import sys
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, asdict
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import requests
 import yaml
@@ -70,8 +76,20 @@ class ConnectionRecord:
 
 
 @dataclass
+class ReplaceRule:
+    """New connection values to apply during a bulk replace."""
+    new_server_address: str = ""
+    new_server_port: str = ""
+    new_database_name: str = ""
+    new_db_username: str = ""
+    new_db_password: str = ""   # empty = do not change password
+    embed_password: Optional[bool] = None
+
+
+@dataclass
 class Config:
     """Typed configuration loaded from config.yaml."""
+    # --- Tableau connection ---
     server_url: str
     site_id: str
     auth_method: str
@@ -83,16 +101,39 @@ class Config:
     request_timeout: int
     max_retries: int
     retry_backoff_seconds: int
+    # --- Filter ---
     connection_type_filter: str
+    # --- Output ---
     html_file: str
     csv_file: str
     log_file: str
     log_level: str
+    # --- Replace ---
+    replace_enabled: bool
+    replace_rules: Dict[str, ReplaceRule]   # keyed by connection_type, e.g. "saphana"
+    # --- Backup ---
+    backup_enabled: bool
+    backup_dir: str
+    backup_download_tdsx: bool
+    backup_json_snapshot: bool
 
 
 # ---------------------------------------------------------------------------
 # Configuration loading
 # ---------------------------------------------------------------------------
+
+def _parse_replace_rule(raw_rule: Dict[str, Any]) -> ReplaceRule:
+    """Parse a single replace rule dict into a ReplaceRule dataclass."""
+    embed = raw_rule.get("embed_password")
+    return ReplaceRule(
+        new_server_address=str(raw_rule.get("new_server_address", "")),
+        new_server_port=str(raw_rule.get("new_server_port", "")),
+        new_database_name=str(raw_rule.get("new_database_name", "")),
+        new_db_username=str(raw_rule.get("new_db_username", "")),
+        new_db_password=str(raw_rule.get("new_db_password", "")),
+        embed_password=bool(embed) if embed is not None else None,
+    )
+
 
 def load_config(config_path: str) -> Config:
     """Load and validate configuration from a YAML file.
@@ -113,13 +154,21 @@ def load_config(config_path: str) -> Config:
     with path.open("r", encoding="utf-8") as fh:
         raw: Dict[str, Any] = yaml.safe_load(fh)
 
-    tab = raw.get("tableau", {})
+    tab  = raw.get("tableau", {})
     filt = raw.get("filter", {})
-    out = raw.get("output", {})
+    out  = raw.get("output", {})
+    rep  = raw.get("replace", {})
+    bak  = raw.get("backup", {})
 
     server_url = tab.get("server_url", "").rstrip("/")
     if not server_url:
         sys.exit("[ERROR] tableau.server_url must be set in config.yaml")
+
+    # Parse per-connection-type replace rules (any key that is a dict)
+    replace_rules: Dict[str, ReplaceRule] = {}
+    for key, val in rep.items():
+        if isinstance(val, dict):
+            replace_rules[key.lower()] = _parse_replace_rule(val)
 
     return Config(
         server_url=server_url,
@@ -138,6 +187,12 @@ def load_config(config_path: str) -> Config:
         csv_file=out.get("csv_file", "tableau_connections_report.csv"),
         log_file=out.get("log_file", "connection_inventory.log"),
         log_level=out.get("log_level", "INFO").upper(),
+        replace_enabled=bool(rep.get("enabled", False)),
+        replace_rules=replace_rules,
+        backup_enabled=bool(bak.get("enabled", True)),
+        backup_dir=str(bak.get("backup_dir", "./tableau_backup")),
+        backup_download_tdsx=bool(bak.get("download_tdsx", True)),
+        backup_json_snapshot=bool(bak.get("json_snapshot", True)),
     )
 
 
@@ -253,18 +308,20 @@ class TableauClient:
         method: str,
         url: str,
         authenticated: bool = True,
+        stream: bool = False,
         **kwargs: Any,
-    ) -> Dict[str, Any]:
+    ) -> Any:
         """Send an HTTP request with retry / back-off logic.
 
         Args:
             method:        HTTP verb (GET, POST, PUT, …).
             url:           Full URL to request.
             authenticated: Whether the auth token header is expected.
+            stream:        If True, return the raw Response object (for downloads).
             **kwargs:      Extra arguments forwarded to requests.request().
 
         Returns:
-            Parsed JSON response body as a dict.
+            Parsed JSON dict, or raw Response when stream=True.
 
         Raises:
             requests.HTTPError: On unrecoverable HTTP errors.
@@ -277,23 +334,27 @@ class TableauClient:
                     method,
                     url,
                     timeout=cfg.request_timeout,
+                    stream=stream,
                     **kwargs,
                 )
 
-                # Rate-limit: 429
                 if resp.status_code == 429:
                     wait = cfg.retry_backoff_seconds * attempt
-                    self.logger.warning("Rate-limited (429). Waiting %ds before retry %d/%d …", wait, attempt, cfg.max_retries)
+                    self.logger.warning(
+                        "Rate-limited (429). Waiting %ds before retry %d/%d …",
+                        wait, attempt, cfg.max_retries,
+                    )
                     time.sleep(wait)
                     continue
 
-                # Auth errors are unrecoverable
                 if resp.status_code == 401:
                     sys.exit(f"[ERROR] Authentication failed (401). Check credentials. URL: {url}")
 
                 resp.raise_for_status()
 
-                # 204 No Content – return empty dict
+                if stream:
+                    return resp
+
                 if resp.status_code == 204 or not resp.content:
                     return {}
 
@@ -301,11 +362,17 @@ class TableauClient:
 
             except requests.exceptions.ConnectionError as exc:
                 wait = cfg.retry_backoff_seconds * attempt
-                self.logger.warning("Connection error (attempt %d/%d): %s. Retrying in %ds …", attempt, cfg.max_retries, exc, wait)
+                self.logger.warning(
+                    "Connection error (attempt %d/%d): %s. Retrying in %ds …",
+                    attempt, cfg.max_retries, exc, wait,
+                )
                 time.sleep(wait)
 
             except requests.exceptions.Timeout:
-                self.logger.warning("Request timed out (attempt %d/%d). Retrying …", attempt, cfg.max_retries)
+                self.logger.warning(
+                    "Request timed out (attempt %d/%d). Retrying …",
+                    attempt, cfg.max_retries,
+                )
                 time.sleep(cfg.retry_backoff_seconds)
 
         sys.exit(f"[ERROR] All {cfg.max_retries} attempts failed for {method} {url}")
@@ -332,23 +399,21 @@ class TableauClient:
             data = self._request("GET", url, params=params)
 
             items = data.get(collection_key, {})
-            # The REST API wraps list responses; drill into the inner list
-            # e.g. {"datasources": {"datasource": [...]}}
             inner_key = list(items.keys())[0] if items else None
             if not inner_key:
                 break
             batch = items[inner_key]
             if isinstance(batch, dict):
-                batch = [batch]  # single-item response is not a list
+                batch = [batch]
             if not batch:
                 break
 
             yield from batch
 
             pagination = data.get("pagination", {})
-            total = int(pagination.get("totalAvailable", 0))
+            total      = int(pagination.get("totalAvailable", 0))
             page_number = int(pagination.get("pageNumber", page))
-            page_size = int(pagination.get("pageSize", self.PAGE_SIZE))
+            page_size   = int(pagination.get("pageSize", self.PAGE_SIZE))
             if page_number * page_size >= total:
                 break
             page += 1
@@ -358,11 +423,7 @@ class TableauClient:
     # ------------------------------------------------------------------
 
     def get_all_datasources(self) -> List[Dict[str, Any]]:
-        """Return all published datasources on the site.
-
-        Returns:
-            List of datasource dicts from the REST API.
-        """
+        """Return all published datasources on the site."""
         self.logger.info("Fetching all published datasources …")
         endpoint = f"/sites/{self.site_id_internal}/datasources"
         items = list(self._paginate(endpoint, "datasources"))
@@ -370,14 +431,7 @@ class TableauClient:
         return items
 
     def get_datasource_connections(self, datasource_id: str) -> List[Dict[str, Any]]:
-        """Return connection details for a single published datasource.
-
-        Args:
-            datasource_id: LUID of the datasource.
-
-        Returns:
-            List of connection dicts.
-        """
+        """Return connection details for a single published datasource."""
         url = f"{self._base}/sites/{self.site_id_internal}/datasources/{datasource_id}/connections"
         self.logger.debug("Fetching connections for datasource %s", datasource_id)
         data = self._request("GET", url)
@@ -386,16 +440,34 @@ class TableauClient:
             conns = [conns]
         return conns
 
+    def download_datasource(self, datasource_id: str, dest_path: Path) -> int:
+        """Download a published datasource as a .tdsx file.
+
+        Args:
+            datasource_id: LUID of the datasource to download.
+            dest_path:     Local file path to save the download to.
+
+        Returns:
+            Number of bytes written.
+        """
+        url = f"{self._base}/sites/{self.site_id_internal}/datasources/{datasource_id}/content"
+        self.logger.debug("Downloading datasource %s -> %s", datasource_id, dest_path)
+        resp = self._request("GET", url, stream=True)
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        bytes_written = 0
+        with dest_path.open("wb") as fh:
+            for chunk in resp.iter_content(chunk_size=65536):
+                if chunk:
+                    fh.write(chunk)
+                    bytes_written += len(chunk)
+        return bytes_written
+
     # ------------------------------------------------------------------
     # Workbook queries
     # ------------------------------------------------------------------
 
     def get_all_workbooks(self) -> List[Dict[str, Any]]:
-        """Return all workbooks on the site.
-
-        Returns:
-            List of workbook dicts from the REST API.
-        """
+        """Return all workbooks on the site."""
         self.logger.info("Fetching all workbooks …")
         endpoint = f"/sites/{self.site_id_internal}/workbooks"
         items = list(self._paginate(endpoint, "workbooks"))
@@ -403,14 +475,7 @@ class TableauClient:
         return items
 
     def get_workbook_connections(self, workbook_id: str) -> List[Dict[str, Any]]:
-        """Return connection details for a single workbook.
-
-        Args:
-            workbook_id: LUID of the workbook.
-
-        Returns:
-            List of connection dicts.
-        """
+        """Return connection details for a single workbook."""
         url = f"{self._base}/sites/{self.site_id_internal}/workbooks/{workbook_id}/connections"
         self.logger.debug("Fetching connections for workbook %s", workbook_id)
         data = self._request("GET", url)
@@ -420,7 +485,7 @@ class TableauClient:
         return conns
 
     # ------------------------------------------------------------------
-    # Phase 2 – update connections
+    # Connection update
     # ------------------------------------------------------------------
 
     def update_datasource_connection(
@@ -434,17 +499,17 @@ class TableauClient:
         db_password: Optional[str] = None,
         embed_password: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Update a single connection on a published datasource (Phase 2).
+        """Update a single connection on a published datasource.
 
-        Only the fields that are not None are included in the request body,
-        so callers only need to pass what they want changed.
+        Only the fields that are not None are included in the request body.
+        Works for all supported connection types (SAP HANA, PostgreSQL, etc.).
 
         Args:
             datasource_id:  LUID of the datasource.
             connection_id:  LUID of the connection to update.
             server_address: New server hostname/IP (optional).
             server_port:    New server port as string (optional).
-            database_name:  New database name (optional).
+            database_name:  New database/schema name (optional).
             db_username:    New database username (optional).
             db_password:    New database password (optional).
             embed_password: Whether to embed the password (optional).
@@ -452,7 +517,10 @@ class TableauClient:
         Returns:
             Updated connection dict returned by the API.
         """
-        url = f"{self._base}/sites/{self.site_id_internal}/datasources/{datasource_id}/connections/{connection_id}"
+        url = (
+            f"{self._base}/sites/{self.site_id_internal}"
+            f"/datasources/{datasource_id}/connections/{connection_id}"
+        )
 
         connection_body: Dict[str, Any] = {}
         if server_address is not None:
@@ -478,18 +546,15 @@ class TableauClient:
 # ---------------------------------------------------------------------------
 
 def _extract_owner(asset: Dict[str, Any]) -> str:
-    """Extract owner display name from an asset dict."""
     owner = asset.get("owner", {})
     return owner.get("name", "") or owner.get("id", "unknown")
 
 
 def _extract_project(asset: Dict[str, Any]) -> str:
-    """Extract project name from an asset dict."""
     return asset.get("project", {}).get("name", "")
 
 
 def _extract_updated(asset: Dict[str, Any]) -> str:
-    """Extract last-updated timestamp from an asset dict."""
     return asset.get("updatedAt", asset.get("createdAt", ""))
 
 
@@ -513,16 +578,19 @@ def collect_connections(
     # ---- Published datasources ----
     datasources = client.get_all_datasources()
     for ds in datasources:
-        ds_id = ds.get("id", "")
+        ds_id   = ds.get("id", "")
         ds_name = ds.get("name", "")
         project = _extract_project(ds)
-        owner = _extract_owner(ds)
+        owner   = _extract_owner(ds)
         updated = _extract_updated(ds)
 
         try:
             connections = client.get_datasource_connections(ds_id)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not fetch connections for datasource '%s' (%s): %s", ds_name, ds_id, exc)
+            logger.warning(
+                "Could not fetch connections for datasource '%s' (%s): %s",
+                ds_name, ds_id, exc,
+            )
             continue
 
         for conn in connections:
@@ -549,16 +617,19 @@ def collect_connections(
     # ---- Workbook embedded connections ----
     workbooks = client.get_all_workbooks()
     for wb in workbooks:
-        wb_id = wb.get("id", "")
+        wb_id   = wb.get("id", "")
         wb_name = wb.get("name", "")
         project = _extract_project(wb)
-        owner = _extract_owner(wb)
+        owner   = _extract_owner(wb)
         updated = _extract_updated(wb)
 
         try:
             connections = client.get_workbook_connections(wb_id)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not fetch connections for workbook '%s' (%s): %s", wb_name, wb_id, exc)
+            logger.warning(
+                "Could not fetch connections for workbook '%s' (%s): %s",
+                wb_name, wb_id, exc,
+            )
             continue
 
         for conn in connections:
@@ -566,7 +637,6 @@ def collect_connections(
             if type_filter and conn_type != type_filter:
                 continue
 
-            # Workbook connections may reference a datasource inside
             ds_ref = conn.get("datasource", {})
             records.append(ConnectionRecord(
                 connection_id=conn.get("id", ""),
@@ -591,24 +661,22 @@ def collect_connections(
 
 
 # ---------------------------------------------------------------------------
-# Phase 2 – update connections from manifest
+# Legacy manifest-based update (--update-connections)
 # ---------------------------------------------------------------------------
 
 def run_update(client: TableauClient, manifest_path: str, logger: logging.Logger) -> None:
-    """Apply connection changes defined in a YAML manifest file.
+    """Apply connection changes defined in a YAML manifest file (legacy mode).
 
-    Manifest format (connections_update.yaml):
-    ::
+    Manifest format (connections_update.yaml)::
 
         updates:
           - datasource_id: "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
             connection_id:  "yyyyyyyy-yyyy-yyyy-yyyy-yyyyyyyyyyyy"
-            # Fields to change (omit fields you do not want to change):
             server_address: "new-db-host.company.com"
             server_port: "5432"
             database_name: "new_db"
             db_username: "svc_tableau"
-            db_password: "s3cr3t"        # optional
+            db_password: "s3cr3t"
             embed_password: true
 
     Args:
@@ -630,10 +698,10 @@ def run_update(client: TableauClient, manifest_path: str, logger: logging.Logger
 
     logger.info("Processing %d connection update(s) …", len(updates))
     success = 0
-    failed = 0
+    failed  = 0
 
     for i, entry in enumerate(updates, start=1):
-        ds_id = entry.get("datasource_id", "")
+        ds_id   = entry.get("datasource_id", "")
         conn_id = entry.get("connection_id", "")
         if not ds_id or not conn_id:
             logger.error("Entry %d is missing datasource_id or connection_id – skipping.", i)
@@ -662,6 +730,406 @@ def run_update(client: TableauClient, manifest_path: str, logger: logging.Logger
             failed += 1
 
     logger.info("Update summary: %d succeeded, %d failed.", success, failed)
+
+
+# ---------------------------------------------------------------------------
+# Backup routine
+# ---------------------------------------------------------------------------
+
+def run_backup(
+    client: TableauClient,
+    records: List[ConnectionRecord],
+    config: Config,
+    logger: logging.Logger,
+) -> Path:
+    """Create a timestamped backup of all matching datasources before replacing.
+
+    Saves:
+    - A JSON snapshot of all connection metadata (pre-change state)
+    - A .tdsx file for each unique published datasource (if enabled)
+
+    Only published datasources (asset_type == "datasource") can be downloaded.
+    Workbook-embedded connections are captured in the JSON snapshot only.
+
+    Args:
+        client:  Authenticated TableauClient.
+        records: List of ConnectionRecord objects to back up.
+        config:  Loaded Config.
+        logger:  Logger instance.
+
+    Returns:
+        Path to the backup folder that was created.
+    """
+    timestamp  = datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_dir = Path(config.backup_dir) / timestamp
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    logger.info("Backup folder: %s", backup_dir.resolve())
+
+    # ---- JSON snapshot ----
+    if config.backup_json_snapshot:
+        snapshot_path = backup_dir / "connections_snapshot.json"
+        snapshot = {
+            "generated_at": datetime.now().isoformat(),
+            "server_url": config.server_url,
+            "site_id": config.site_id,
+            "connection_type_filter": config.connection_type_filter,
+            "records": [asdict(r) for r in records],
+        }
+        snapshot_path.write_text(
+            json.dumps(snapshot, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        logger.info("JSON snapshot saved: %s (%d records)", snapshot_path, len(records))
+
+    # ---- .tdsx downloads ----
+    if config.backup_download_tdsx:
+        # De-duplicate: only download each published datasource once
+        seen: set = set()
+        ds_records = [r for r in records if r.asset_type == "datasource" and r.asset_id not in seen and not seen.add(r.asset_id)]  # type: ignore[func-returns-value]
+
+        logger.info("Downloading %d datasource file(s) …", len(ds_records))
+        ok = 0
+        fail = 0
+        for r in ds_records:
+            safe_name = "".join(c if c.isalnum() or c in "-_." else "_" for c in r.asset_name)
+            dest = backup_dir / f"{safe_name}_{r.asset_id[:8]}.tdsx"
+            try:
+                size = client.download_datasource(r.asset_id, dest)
+                logger.info(
+                    "  Downloaded: %s  (%.1f KB)", dest.name, size / 1024
+                )
+                ok += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("  Failed to download '%s': %s", r.asset_name, exc)
+                fail += 1
+
+        logger.info(
+            "Datasource downloads: %d succeeded, %d failed.", ok, fail
+        )
+
+    return backup_dir
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 – safe bulk replace
+# ---------------------------------------------------------------------------
+
+def _apply_rule_to_record(
+    client: TableauClient,
+    record: ConnectionRecord,
+    rule: ReplaceRule,
+    logger: logging.Logger,
+) -> Tuple[bool, str]:
+    """Apply one replace rule to one ConnectionRecord.
+
+    Args:
+        client: Authenticated TableauClient.
+        record: The connection to update.
+        rule:   New values to apply.
+        logger: Logger instance.
+
+    Returns:
+        Tuple of (success: bool, message: str).
+    """
+    try:
+        client.update_datasource_connection(
+            datasource_id=record.asset_id,
+            connection_id=record.connection_id,
+            server_address=rule.new_server_address or None,
+            server_port=rule.new_server_port or None,
+            database_name=rule.new_database_name or None,
+            db_username=rule.new_db_username or None,
+            db_password=rule.new_db_password or None,
+            embed_password=rule.embed_password,
+        )
+        return True, "OK"
+    except Exception as exc:  # noqa: BLE001
+        return False, str(exc)
+
+
+def _print_bold(text: str) -> None:
+    """Print text with ANSI bold formatting (falls back gracefully on Windows)."""
+    try:
+        print(f"\033[1m{text}\033[0m", flush=True)
+    except Exception:  # noqa: BLE001
+        print(text, flush=True)
+
+
+def _print_warning_banner(records: List[ConnectionRecord], backup_dir: Path, config: Config) -> None:
+    """Print a prominent safety warning before any replacement."""
+    ds_count   = sum(1 for r in records if r.asset_type == "datasource")
+    conn_type  = config.connection_type_filter.upper() or "ALL"
+    rule       = config.replace_rules.get(config.connection_type_filter, ReplaceRule())
+
+    lines = [
+        "",
+        "╔══════════════════════════════════════════════════════════════════════╗",
+        "║                                                                      ║",
+        "║   ⚠️  WARNING  –  DESTRUCTIVE BULK OPERATION                        ║",
+        "║                                                                      ║",
+        f"║   Connection type : {conn_type:<50}║",
+        f"║   Datasources     : {ds_count:<50}║",
+        "║                                                                      ║",
+        "║   NEW VALUES TO BE APPLIED:                                          ║",
+        f"║     Server address: {rule.new_server_address or '(unchanged)':<50}║",
+        f"║     Server port   : {rule.new_server_port or '(unchanged)':<50}║",
+        f"║     Database name : {rule.new_database_name or '(unchanged)':<50}║",
+        f"║     DB username   : {rule.new_db_username or '(unchanged)':<50}║",
+        "║                                                                      ║",
+        "║   BACKUP LOCATION:                                                   ║",
+        f"║     {str(backup_dir)[:68]:<68}║",
+        "║                                                                      ║",
+        "║   RECOMMENDATIONS BEFORE PROCEEDING:                                 ║",
+        "║   [ ] Run on a TEST / DEV environment first                          ║",
+        "║   [ ] Verify the backup folder contains .tdsx files                  ║",
+        "║   [ ] Confirm the new server/port/database are reachable             ║",
+        "║   [ ] Inform affected Tableau users of possible reconnects           ║",
+        "║   [ ] Have a rollback plan ready                                     ║",
+        "║                                                                      ║",
+        "╚══════════════════════════════════════════════════════════════════════╝",
+        "",
+    ]
+    for line in lines:
+        _print_bold(line)
+
+
+def run_replace(
+    client: TableauClient,
+    records: List[ConnectionRecord],
+    config: Config,
+    logger: logging.Logger,
+) -> None:
+    """Safe bulk replace of connection strings on published datasources.
+
+    Flow:
+      1. Validate that a replace rule exists for the configured connection type.
+      2. Run backup (JSON snapshot + .tdsx downloads).
+      3. Print bold safety warning.
+      4. Interactive test: apply replacement to ONE user-specified datasource.
+      5. Two-step confirmation before applying to all remaining datasources.
+      6. Batch replace; print final summary.
+      7. Re-run inventory and regenerate HTML report with updated values.
+
+    NOTE: Only *published* datasources (asset_type == "datasource") can be
+    updated via the REST API. Workbook-embedded connections are reported but
+    cannot be changed through this endpoint – the workbook must be edited
+    in Tableau Desktop.
+
+    Args:
+        client:  Authenticated TableauClient.
+        records: Connection inventory (from collect_connections).
+        config:  Loaded Config.
+        logger:  Logger instance.
+    """
+    conn_type = config.connection_type_filter
+    if not conn_type:
+        sys.exit(
+            "[ERROR] filter.connection_type must be set when using --replace. "
+            "Empty filter would attempt to update ALL connection types."
+        )
+
+    rule = config.replace_rules.get(conn_type)
+    if rule is None:
+        sys.exit(
+            f"[ERROR] No replace rule found for connection type '{conn_type}'. "
+            f"Add a 'replace.{conn_type}:' section to config.yaml."
+        )
+
+    # Only published datasources are updatable
+    ds_records = [r for r in records if r.asset_type == "datasource"]
+    wb_records = [r for r in records if r.asset_type == "workbook_embedded"]
+
+    if not ds_records:
+        logger.warning(
+            "No published datasource connections found for type '%s'. Nothing to replace.",
+            conn_type,
+        )
+        if wb_records:
+            print(
+                f"\nNote: {len(wb_records)} workbook-embedded connection(s) were found but "
+                "cannot be updated via the REST API. Those workbooks must be updated in "
+                "Tableau Desktop.\n"
+            )
+        return
+
+    if wb_records:
+        print(
+            f"\nNote: {len(wb_records)} workbook-embedded connection(s) will NOT be updated "
+            "(REST API limitation – update those workbooks manually in Tableau Desktop).\n"
+        )
+
+    # ---- 1. Backup ----
+    if config.backup_enabled:
+        logger.info("Starting backup …")
+        backup_dir = run_backup(client, ds_records, config, logger)
+    else:
+        backup_dir = Path("(backup disabled)")
+        logger.warning("Backup is disabled (backup.enabled = false). Proceeding without backup.")
+
+    # ---- 2. Warning banner ----
+    _print_warning_banner(ds_records, backup_dir, config)
+
+    # ---- 3. Test on one datasource ----
+    print("=" * 72)
+    print("STEP 1 OF 2  –  TEST REPLACEMENT")
+    print("=" * 72)
+    print("\nAvailable datasource IDs in this inventory:")
+    for r in ds_records:
+        print(f"  {r.asset_id}  |  {r.asset_name}  |  project: {r.project_name}")
+
+    print(
+        "\nEnter the ID of ONE datasource to test the replacement on first.\n"
+        "The change will be applied to that datasource only.\n"
+        "(Press Enter without typing an ID to ABORT without making any changes.)\n"
+    )
+    test_id = input("Test datasource ID: ").strip()
+
+    if not test_id:
+        print("\nAborted. No changes were made.")
+        logger.info("User aborted at test-datasource prompt. No changes made.")
+        return
+
+    # Find the matching record(s) for the test datasource
+    test_records = [r for r in ds_records if r.asset_id == test_id]
+    if not test_records:
+        print(f"\n[ERROR] No datasource found with ID '{test_id}' in the current inventory.")
+        print("Aborted. No changes were made.")
+        logger.error("Test datasource ID '%s' not found in inventory.", test_id)
+        return
+
+    print(f"\nApplying replacement to: {test_records[0].asset_name} …")
+    test_success = True
+    for tr in test_records:
+        ok, msg = _apply_rule_to_record(client, tr, rule, logger)
+        if ok:
+            print(f"  ✓  Connection {tr.connection_id[:8]}… updated successfully.")
+            logger.info(
+                "TEST: Updated connection %s on datasource '%s'",
+                tr.connection_id, tr.asset_name,
+            )
+        else:
+            print(f"  ✗  Connection {tr.connection_id[:8]}… FAILED: {msg}")
+            logger.error(
+                "TEST: Failed to update connection %s on '%s': %s",
+                tr.connection_id, tr.asset_name, msg,
+            )
+            test_success = False
+
+    if not test_success:
+        print(
+            "\n[WARNING] The test replacement had errors. "
+            "Review the errors above before deciding how to proceed."
+        )
+
+    print("\nPlease verify the test datasource in Tableau now.")
+    print("  - Open Tableau and check the datasource connection settings.")
+    print("  - Confirm the new server/port/database are correct.")
+    print()
+    proceed = input(
+        "Did the test succeed and do you want to proceed with ALL remaining "
+        f"{len(ds_records) - 1} datasource(s)? [yes/NO]: "
+    ).strip().lower()
+
+    if proceed != "yes":
+        print("\nAborted after test. The test datasource was already updated.")
+        print(f"You can restore it from the backup at: {backup_dir}")
+        logger.info("User declined to proceed after test replacement.")
+        return
+
+    # ---- 4. Final confirmation ----
+    remaining = [r for r in ds_records if r.asset_id != test_id]
+    if not remaining:
+        print("\nAll datasources already processed (only one datasource was in scope).")
+        logger.info("Replacement complete – only one datasource was in scope.")
+        _regenerate_report(client, config, logger, label="post-replacement")
+        return
+
+    print()
+    print("=" * 72)
+    print("STEP 2 OF 2  –  FINAL CONFIRMATION")
+    print("=" * 72)
+    _print_bold(
+        f"\nYou are about to update {len(remaining)} more datasource(s).\n"
+        "This action CANNOT be automatically undone.\n"
+    )
+    confirm = input(
+        f'Type  CONFIRM  to apply changes to all {len(remaining)} datasource(s), '
+        'or anything else to abort: '
+    ).strip()
+
+    if confirm != "CONFIRM":
+        print("\nAborted. No further changes were made.")
+        print(f"The test datasource was already updated. Backup at: {backup_dir}")
+        logger.info("User did not type CONFIRM. Batch replace aborted.")
+        return
+
+    # ---- 5. Batch replace ----
+    print(f"\nApplying replacement to {len(remaining)} datasource(s) …\n")
+    logger.info("Starting batch replacement for %d datasource(s) …", len(remaining))
+    success = 0
+    failed  = 0
+
+    for r in remaining:
+        ok, msg = _apply_rule_to_record(client, r, rule, logger)
+        if ok:
+            success += 1
+            print(f"  ✓  {r.asset_name}  ({r.asset_id[:8]}…)")
+            logger.info("Updated '%s' (%s)", r.asset_name, r.asset_id)
+        else:
+            failed += 1
+            print(f"  ✗  {r.asset_name}  ({r.asset_id[:8]}…)  ERROR: {msg}")
+            logger.error("Failed '%s' (%s): %s", r.asset_name, r.asset_id, msg)
+
+    # ---- 6. Summary ----
+    total = len(ds_records)
+    print()
+    _print_bold(
+        f"Replacement complete: {success + 1}/{total} succeeded "
+        f"(including test), {failed} failed."
+    )
+    if failed:
+        print(f"\n[WARNING] {failed} datasource(s) failed. Check the log for details.")
+    logger.info(
+        "Batch replacement done: %d succeeded (incl. test), %d failed, %d total.",
+        success + 1, failed, total,
+    )
+
+    # ---- 7. Regenerate report ----
+    _regenerate_report(client, config, logger, label="post-replacement")
+
+
+def _regenerate_report(
+    client: TableauClient,
+    config: Config,
+    logger: logging.Logger,
+    label: str = "",
+) -> None:
+    """Re-run inventory and write a fresh HTML/CSV report.
+
+    Args:
+        client: Authenticated TableauClient.
+        config: Loaded Config.
+        logger: Logger instance.
+        label:  Optional label suffix for the report title.
+    """
+    logger.info("Regenerating inventory report …")
+    records = collect_connections(client, config.connection_type_filter, logger)
+
+    # Adjust output filenames to avoid overwriting the pre-change report
+    if label:
+        stem_html = Path(config.html_file).stem
+        stem_csv  = Path(config.csv_file).stem if config.csv_file else ""
+        ts         = datetime.now().strftime("%Y%m%d_%H%M%S")
+        new_config = Config(
+            **{**config.__dict__,
+               "html_file": str(Path(config.html_file).parent / f"{stem_html}_{label}_{ts}.html"),
+               "csv_file":  str(Path(config.csv_file).parent / f"{stem_csv}_{label}_{ts}.csv") if stem_csv else ""},
+        )
+    else:
+        new_config = config
+
+    generate_html(records, new_config, logger)
+    export_csv(records, new_config.csv_file, logger)
+    logger.info("Post-replacement report complete.")
 
 
 # ---------------------------------------------------------------------------
@@ -696,6 +1164,32 @@ def export_csv(records: List[ConnectionRecord], csv_path: str, logger: logging.L
 # HTML report
 # ---------------------------------------------------------------------------
 
+def _asset_url(server_url: str, site_id: str, asset_type: str, asset_id: str, workbook_id: str = "") -> str:
+    """Build a Tableau UI URL for a datasource or workbook.
+
+    Args:
+        server_url:  Base server URL (no trailing slash).
+        site_id:     Site content URL (empty string for default site).
+        asset_type:  "datasource" or "workbook_embedded".
+        asset_id:    LUID of the datasource.
+        workbook_id: LUID of the workbook (for workbook_embedded rows).
+
+    Returns:
+        Full Tableau UI URL string.
+    """
+    if site_id:
+        prefix = f"{server_url}/#/site/{site_id}"
+    else:
+        prefix = f"{server_url}/#"
+
+    if asset_type == "datasource":
+        return f"{prefix}/datasources/{asset_id}"
+    else:
+        # For workbook-embedded, link to the workbook
+        wid = workbook_id or asset_id
+        return f"{prefix}/workbooks/{wid}"
+
+
 _HTML_TEMPLATE = """\
 <!DOCTYPE html>
 <html lang="en">
@@ -704,24 +1198,20 @@ _HTML_TEMPLATE = """\
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Tableau Connection Inventory</title>
 <style>
-  /* ---- Base ---- */
   *, *::before, *::after {{ box-sizing: border-box; }}
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
          margin: 0; padding: 0; background: #f5f6fa; color: #2d3436; font-size: 14px; }}
   h1 {{ margin: 0; font-size: 1.6rem; font-weight: 700; }}
   h2 {{ font-size: 1.1rem; font-weight: 600; margin: 0 0 .75rem; }}
 
-  /* ---- Header ---- */
   .header {{ background: linear-gradient(135deg, #005f99 0%, #0093d0 100%);
              color: #fff; padding: 1.5rem 2rem; display: flex;
              align-items: center; gap: 1rem; }}
   .header svg {{ flex-shrink: 0; }}
   .header-meta {{ margin-top: .25rem; font-size: .82rem; opacity: .85; }}
 
-  /* ---- Layout ---- */
   .content {{ padding: 1.5rem 2rem; max-width: 1600px; margin: 0 auto; }}
 
-  /* ---- Summary cards ---- */
   .cards {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
             gap: 1rem; margin-bottom: 1.5rem; }}
   .card {{ background: #fff; border-radius: 8px; padding: 1rem 1.25rem;
@@ -729,7 +1219,6 @@ _HTML_TEMPLATE = """\
   .card-value {{ font-size: 2rem; font-weight: 700; color: #005f99; line-height: 1; }}
   .card-label {{ font-size: .8rem; color: #636e72; margin-top: .25rem; }}
 
-  /* ---- Breakdown section ---- */
   .breakdown {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
                 gap: 1rem; margin-bottom: 1.5rem; }}
   .breakdown-box {{ background: #fff; border-radius: 8px; padding: 1rem 1.25rem;
@@ -742,7 +1231,6 @@ _HTML_TEMPLATE = """\
   .badge {{ display: inline-block; padding: .15rem .5rem; border-radius: 12px;
             font-size: .75rem; font-weight: 600; background: #e8f4fd; color: #005f99; }}
 
-  /* ---- Controls ---- */
   .controls {{ display: flex; gap: .75rem; flex-wrap: wrap; align-items: center;
                margin-bottom: .75rem; }}
   .controls input {{ padding: .45rem .75rem; border: 1px solid #b2bec3; border-radius: 6px;
@@ -755,7 +1243,6 @@ _HTML_TEMPLATE = """\
           font-size: .82rem; background: #fff; cursor: pointer; color: #2d3436; }}
   .btn:hover {{ background: #f0f3f8; }}
 
-  /* ---- Main table ---- */
   .table-wrap {{ background: #fff; border-radius: 8px; box-shadow: 0 1px 4px rgba(0,0,0,.1);
                  overflow-x: auto; }}
   table {{ width: 100%; border-collapse: collapse; font-size: .82rem; }}
@@ -775,8 +1262,9 @@ _HTML_TEMPLATE = """\
   .pw-yes {{ color: #27ae60; font-weight: 600; }}
   .pw-no  {{ color: #e74c3c; font-weight: 600; }}
   .no-data {{ text-align: center; padding: 2rem; color: #b2bec3; font-size: .9rem; }}
+  a.asset-link {{ color: #005f99; text-decoration: none; }}
+  a.asset-link:hover {{ text-decoration: underline; }}
 
-  /* ---- Footer ---- */
   .footer {{ text-align: center; font-size: .78rem; color: #b2bec3; padding: 1.5rem; }}
 
   @media print {{
@@ -788,7 +1276,6 @@ _HTML_TEMPLATE = """\
 </head>
 <body>
 
-<!-- ===== Header ===== -->
 <div class="header">
   <svg width="40" height="40" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
     <rect width="40" height="40" rx="8" fill="rgba(255,255,255,.15)"/>
@@ -809,10 +1296,8 @@ _HTML_TEMPLATE = """\
   </div>
 </div>
 
-<!-- ===== Content ===== -->
 <div class="content">
 
-  <!-- Summary cards -->
   <div class="cards">
     <div class="card">
       <div class="card-value">{total_connections}</div>
@@ -840,7 +1325,6 @@ _HTML_TEMPLATE = """\
     </div>
   </div>
 
-  <!-- Breakdown tables -->
   <div class="breakdown">
     <div class="breakdown-box">
       <h2>By Server Address</h2>
@@ -865,7 +1349,6 @@ _HTML_TEMPLATE = """\
     </div>
   </div>
 
-  <!-- Controls -->
   <div class="controls">
     <label>Search:</label>
     <input type="text" id="searchInput" placeholder="Filter any column …" oninput="filterTable()">
@@ -882,7 +1365,6 @@ _HTML_TEMPLATE = """\
     <span id="rowCount" style="font-size:.8rem;color:#636e72;margin-left:auto;"></span>
   </div>
 
-  <!-- Main table -->
   <div class="table-wrap">
     <table id="mainTable">
       <thead>
@@ -908,24 +1390,21 @@ _HTML_TEMPLATE = """\
     </table>
   </div>
 
-</div><!-- /.content -->
+</div>
 
 <div class="footer">
   Tableau Connection Inventory &bull; Generated {generated_at}
 </div>
 
 <script>
-/* ---- Raw data for CSV export ---- */
 const RAW_DATA = {raw_json};
 
-/* ---- Sort ---- */
 let sortCol = -1, sortAsc = true;
 function sortTable(col) {{
   const ths = document.querySelectorAll('#mainTable thead th');
   ths.forEach((th, i) => th.classList.remove('asc','desc'));
   if (sortCol === col) sortAsc = !sortAsc; else {{ sortCol = col; sortAsc = true; }}
   ths[col].classList.add(sortAsc ? 'asc' : 'desc');
-
   const tbody = document.getElementById('tableBody');
   const rows = Array.from(tbody.querySelectorAll('tr[data-row]'));
   rows.sort((a, b) => {{
@@ -937,7 +1416,6 @@ function sortTable(col) {{
   updateCount();
 }}
 
-/* ---- Search filter ---- */
 function filterTable() {{
   const q = document.getElementById('searchInput').value.toLowerCase();
   const rows = document.querySelectorAll('#tableBody tr[data-row]');
@@ -947,21 +1425,13 @@ function filterTable() {{
   updateCount();
 }}
 
-/* ---- Group-by ---- */
 function applyGrouping() {{
   const field = document.getElementById('groupBy').value;
   const tbody  = document.getElementById('tableBody');
-  // Remove old group headers
   tbody.querySelectorAll('tr.group-header').forEach(r => r.remove());
   if (!field) return;
-
   const rows = Array.from(tbody.querySelectorAll('tr[data-row]'));
-  const colMap = {{
-    server_address: 6,
-    database_name: 8,
-    project_name: 3,
-    asset_type: 0,
-  }};
+  const colMap = {{ server_address: 6, database_name: 8, project_name: 3, asset_type: 0 }};
   const col = colMap[field];
   rows.sort((a,b) => {{
     const av = a.cells[col]?.textContent.trim() ?? '';
@@ -976,7 +1446,7 @@ function applyGrouping() {{
       gh.className = 'group-header';
       gh.innerHTML = `<td colspan="13" style="background:#e8f4fd;font-weight:700;
         padding:.4rem .75rem;color:#005f99;font-size:.8rem;letter-spacing:.04em;">
-        ${{field.replace('_',' ').toUpperCase()}}: ${{val}}</td>`;
+        ${{field.replace(/_/g,' ').toUpperCase()}}: ${{val}}</td>`;
       tbody.appendChild(gh);
       lastVal = val;
     }}
@@ -985,7 +1455,6 @@ function applyGrouping() {{
   updateCount();
 }}
 
-/* ---- Row counter ---- */
 function updateCount() {{
   const total   = document.querySelectorAll('#tableBody tr[data-row]').length;
   const visible = Array.from(document.querySelectorAll('#tableBody tr[data-row]'))
@@ -994,7 +1463,6 @@ function updateCount() {{
     total === visible ? `${{total}} connection(s)` : `Showing ${{visible}} of ${{total}}`;
 }}
 
-/* ---- CSV export ---- */
 function exportCSV() {{
   const headers = Object.keys(RAW_DATA[0] || {{}});
   const lines = [headers.join(',')];
@@ -1008,7 +1476,6 @@ function exportCSV() {{
   a.click();
 }}
 
-/* ---- Init ---- */
 updateCount();
 </script>
 </body>
@@ -1017,27 +1484,15 @@ updateCount();
 
 
 def _breakdown_rows(records: List[ConnectionRecord], key: str) -> str:
-    """Build HTML table rows for a breakdown section.
-
-    Args:
-        records: List of ConnectionRecord objects.
-        key:     Attribute name on ConnectionRecord to group by.
-
-    Returns:
-        HTML string of <tr> elements.
-    """
     counts: Dict[str, int] = {}
     for r in records:
         val = getattr(r, key, "") or "(empty)"
         counts[val] = counts.get(val, 0) + 1
-
     rows = sorted(counts.items(), key=lambda x: -x[1])
-    parts = []
-    for val, cnt in rows:
-        parts.append(
-            f'<tr><td>{_esc(val)}</td>'
-            f'<td><span class="badge">{cnt}</span></td></tr>'
-        )
+    parts = [
+        f'<tr><td>{_esc(val)}</td><td><span class="badge">{cnt}</span></td></tr>'
+        for val, cnt in rows
+    ]
     return "".join(parts) or '<tr><td colspan="2" class="no-data">No data</td></tr>'
 
 
@@ -1052,11 +1507,17 @@ def _esc(text: str) -> str:
     )
 
 
-def _table_rows(records: List[ConnectionRecord]) -> str:
-    """Build HTML table rows for the main inventory table.
+def _table_rows(
+    records: List[ConnectionRecord],
+    server_url: str,
+    site_id: str,
+) -> str:
+    """Build HTML table rows for the main inventory table with clickable asset links.
 
     Args:
-        records: List of ConnectionRecord objects.
+        records:    List of ConnectionRecord objects.
+        server_url: Base Tableau server URL (for building asset links).
+        site_id:    Site content URL (for building asset links).
 
     Returns:
         HTML string of <tr> elements.
@@ -1076,11 +1537,23 @@ def _table_rows(records: List[ConnectionRecord]) -> str:
             if r.password_embedded
             else '<span class="pw-no">No</span>'
         )
+
+        # Asset name – linked to datasource page
+        ds_url    = _asset_url(server_url, site_id, r.asset_type, r.asset_id, r.workbook_id)
+        asset_link = f'<a class="asset-link" href="{_esc(ds_url)}" target="_blank">{_esc(r.asset_name)}</a>'
+
+        # Workbook name – linked to workbook page (if present)
+        if r.workbook_name and r.workbook_id:
+            wb_url  = _asset_url(server_url, site_id, "workbook_embedded", r.asset_id, r.workbook_id)
+            wb_cell = f'<a class="asset-link" href="{_esc(wb_url)}" target="_blank">{_esc(r.workbook_name)}</a>'
+        else:
+            wb_cell = ""
+
         parts.append(
             f'<tr data-row="{i}">'
             f"<td>{asset_tag}</td>"
-            f"<td>{_esc(r.asset_name)}</td>"
-            f"<td>{_esc(r.workbook_name)}</td>"
+            f"<td>{asset_link}</td>"
+            f"<td>{wb_cell}</td>"
             f"<td>{_esc(r.project_name)}</td>"
             f"<td>{_esc(r.owner_name)}</td>"
             f"<td>{_esc(r.connection_type)}</td>"
@@ -1109,11 +1582,11 @@ def generate_html(
         logger:  Logger instance.
     """
     generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    servers = {r.server_address for r in records if r.server_address}
-    databases = {r.database_name for r in records if r.database_name}
-    ds_count = sum(1 for r in records if r.asset_type == "datasource")
-    wb_count = sum(1 for r in records if r.asset_type == "workbook_embedded")
-    pw_embedded = sum(1 for r in records if r.password_embedded)
+    servers      = {r.server_address for r in records if r.server_address}
+    databases    = {r.database_name  for r in records if r.database_name}
+    ds_count     = sum(1 for r in records if r.asset_type == "datasource")
+    wb_count     = sum(1 for r in records if r.asset_type == "workbook_embedded")
+    pw_embedded  = sum(1 for r in records if r.password_embedded)
 
     raw_json = json.dumps([asdict(r) for r in records], ensure_ascii=False)
 
@@ -1131,7 +1604,7 @@ def generate_html(
         server_breakdown_rows=_breakdown_rows(records, "server_address"),
         db_breakdown_rows=_breakdown_rows(records, "database_name"),
         project_breakdown_rows=_breakdown_rows(records, "project_name"),
-        table_rows=_table_rows(records),
+        table_rows=_table_rows(records, config.server_url, config.site_id),
         raw_json=raw_json,
     )
 
@@ -1145,13 +1618,9 @@ def generate_html(
 # ---------------------------------------------------------------------------
 
 def parse_args() -> argparse.Namespace:
-    """Parse command-line arguments.
-
-    Returns:
-        Parsed namespace.
-    """
+    """Parse command-line arguments."""
     parser = argparse.ArgumentParser(
-        description="Tableau Connection Inventory – discover and report on database connections.",
+        description="Tableau Connection Inventory – discover, report on, and bulk-replace database connections.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -1172,23 +1641,40 @@ def parse_args() -> argparse.Namespace:
         help="Enable DEBUG logging to console.",
     )
     parser.add_argument(
+        "--replace",
+        action="store_true",
+        help=(
+            "Phase 2: Run safe bulk replacement of connection strings. "
+            "Requires replace.enabled=true in config.yaml."
+        ),
+    )
+    parser.add_argument(
         "--update-connections",
         metavar="MANIFEST",
-        help="Phase 2: Path to a YAML manifest of connection updates to apply.",
+        help="Legacy: Path to a YAML manifest of connection updates to apply.",
     )
     return parser.parse_args()
 
 
 def main() -> None:
-    """Entry point – orchestrate inventory or update run."""
-    args = parse_args()
+    """Entry point – orchestrate inventory, replace, or update run."""
+    args   = parse_args()
     config = load_config(args.config)
     logger = setup_logging(config.log_level, config.log_file, args.verbose)
 
     logger.info("=" * 60)
     logger.info("Tableau Connection Inventory starting")
-    logger.info("Config: %s | Dry-run: %s | Verbose: %s", args.config, args.dry_run, args.verbose)
+    logger.info(
+        "Config: %s | Dry-run: %s | Replace: %s | Verbose: %s",
+        args.config, args.dry_run, args.replace, args.verbose,
+    )
     logger.info("=" * 60)
+
+    if args.replace and not config.replace_enabled:
+        sys.exit(
+            "[ERROR] --replace flag used but replace.enabled is false in config.yaml.\n"
+            "Set  replace:\n  enabled: true  to enable bulk replacement."
+        )
 
     client = TableauClient(config, logger)
 
@@ -1202,6 +1688,15 @@ def main() -> None:
 
         if args.update_connections:
             run_update(client, args.update_connections, logger)
+
+        elif args.replace:
+            logger.info("Running inventory before replacement …")
+            records = collect_connections(client, config.connection_type_filter, logger)
+            generate_html(records, config, logger)
+            export_csv(records, config.csv_file, logger)
+            logger.info("Pre-replacement inventory report saved.")
+            run_replace(client, records, config, logger)
+
         else:
             records = collect_connections(client, config.connection_type_filter, logger)
             generate_html(records, config, logger)

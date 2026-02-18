@@ -72,3 +72,46 @@ output:
 
   # Log level: DEBUG | INFO | WARNING | ERROR
   log_level: "INFO"
+
+# =============================================================================
+# Phase 2 – Bulk Connection Replacement
+# =============================================================================
+# IMPORTANT: replace.enabled must be explicitly set to true before --replace
+# will do anything. This is a safety gate to prevent accidental mass changes.
+#
+# Add one subsection per connection type you need to replace.
+# The subsection key must match filter.connection_type exactly (lowercase).
+# Only fields with non-empty values are sent to the API; leave a field as ""
+# to keep the existing value unchanged.
+replace:
+  enabled: false   # ← Set to true only when you are ready to perform replacements
+
+  # --- SAP HANA ---
+  # SAP HANA default port: 3<instance>15, e.g. 30015 for instance 00
+  saphana:
+    new_server_address: "NEW_HANA_HOST"
+    new_server_port: "30015"      # SAP HANA: 3<instance>15, e.g. 30015 for instance 00
+    new_database_name: "SYSTEMDB" # SYSTEMDB or your tenant database name
+    new_db_username: ""           # Leave "" to keep existing username
+    new_db_password: ""           # Leave "" to keep existing password (not sent to API)
+    embed_password: true
+
+  # --- PostgreSQL ---
+  postgres:
+    new_server_address: "NEW_PG_HOST"
+    new_server_port: "5432"
+    new_database_name: "NEW_DATABASE_NAME"
+    new_db_username: ""
+    new_db_password: ""
+    embed_password: false
+
+# =============================================================================
+# Backup Settings
+# =============================================================================
+# A backup is automatically created before any --replace operation.
+# Includes: JSON metadata snapshot + .tdsx file download for each datasource.
+backup:
+  enabled: true
+  backup_dir: "./tableau_backup"   # Folder where backups are stored (timestamped subfolders)
+  download_tdsx: true              # Download .tdsx file for each matched datasource
+  json_snapshot: true              # Save JSON snapshot of all connection metadata
