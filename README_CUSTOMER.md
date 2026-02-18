@@ -144,8 +144,6 @@ The tool updates Tableau data source connections by calling the **Tableau REST A
 | Database password | ✅ Yes | Works when `embed_password` is also set |
 | Embed password flag | ✅ Yes | Set to `~` (null) in config to leave it unchanged |
 
-**For SAP HANA specifically:** The customer requirement *"Es müssen sowohl der Port, als auch der Name umgestellt werden"* refers to the **server hostname** ("Name" = the FQDN of the new SAP HANA server) and the **port** — not the HANA tenant database name. Both of those are fully supported. The database type stays the same, exactly as stated.
-
 **What to do if `dbName` needs to change:** The database name inside the datasource file cannot be changed via the REST API. For those datasources, the change must be made manually in Tableau Desktop: open the datasource, edit the connection, update the database name, and republish.
 
 ---

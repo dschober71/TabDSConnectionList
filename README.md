@@ -173,9 +173,6 @@ These limitations were discovered through live API testing and affect the bulk-r
 
 **Workaround:** Leave `new_database_name: ""` in `config.yaml` for all connection types. Only `serverAddress` and `serverPort` are reliably updatable. The config template defaults reflect this.
 
-**What the customer requirement "Port und Name" means for SAP HANA:**
-The "Name" refers to the **server hostname** (`new_server_address`), not the HANA tenant database name. Changing the server hostname and port is fully supported.
-
 ---
 
 ### `webpageUrl` is omitted from datasource responses at large page sizes
