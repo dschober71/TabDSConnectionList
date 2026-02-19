@@ -191,6 +191,52 @@ The `PUT .../datasources/{id}/connections/{conn_id}` endpoint only works for **p
 
 ---
 
+## Experimental: Document API `dbName` Update
+
+Because the REST API cannot update `dbName`, this project includes an optional second pass that uses the unofficial [`tableaudocumentapi`](https://github.com/tableau/document-api-python) library to modify the database name directly inside the `.tdsx` file.
+
+### How it works
+
+1. Download the `.tdsx` file via `GET /datasources/{id}/content`
+2. Parse the embedded XML using `tableaudocumentapi.Datasource.from_file()`
+3. Set `connection.dbname` on every connection found in the file
+4. Save the modified file locally
+5. Re-publish to Tableau via `PUT /datasources/{id}?overwrite=true` (multipart upload)
+
+### Important caveats
+
+| Concern | Details |
+|---|---|
+| Unsupported library | `tableaudocumentapi` is unofficial and not actively maintained (last release: v0.11, November 2022). Use at your own risk. |
+| Republish disruption | Re-publishing a datasource is more invasive than a REST API connection update. The datasource may briefly be unavailable and subscriptions or permissions may be reset in some Tableau configurations. |
+| Opt-in only | The Document API pass is **disabled by default**. Set `replace.use_document_api: true` in `config.yaml` to enable it. |
+| Separate dependency | Requires `pip install -r requirements-docapi.txt` (not included in `requirements.txt`). |
+
+### Setup
+
+```bash
+# 1. Install the optional dependency
+pip install -r requirements-docapi.txt
+
+# 2. Enable in config.yaml
+replace:
+  use_document_api: true
+  postgres:
+    new_database_name: "new_db_name"   # must be non-empty for the pass to run
+    ...
+
+# 3. Run as normal
+python tableau_connection_inventory.py --replace
+```
+
+The Document API pass runs **after** the REST API replacement step, as an additional interactive confirmation step.
+
+### Branch note
+
+This feature lives on the `feature/document-api-dbname` branch. It is not merged to `main` because the underlying library is unsupported and the republish approach has side effects that must be validated per environment.
+
+---
+
 ## HTML Report – Asset Links
 
 Datasource and workbook names in the HTML report are clickable links to the Tableau UI. The links use the `webpageUrl` field returned by the Tableau REST API (which contains the correct numeric `vizportalId`). A LUID-based fallback is used only if `webpageUrl` is not present in the API response.
@@ -224,7 +270,8 @@ Datasource and workbook names in the HTML report are clickable links to the Tabl
 ├── tableau_connection_inventory.py   # Main script
 ├── config.yaml.template              # Configuration template (commit this)
 ├── config.yaml                       # Your local config (gitignored – never commit)
-├── requirements.txt                  # Python dependencies
+├── requirements.txt                  # Python dependencies (core)
+├── requirements-docapi.txt           # Optional: Document API dependency (tableaudocumentapi)
 ├── README.md                         # This file (developer reference)
 └── README_CUSTOMER.md                # Non-technical user guide
 ```

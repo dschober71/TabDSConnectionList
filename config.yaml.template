@@ -86,6 +86,29 @@ output:
 replace:
   enabled: false   # ← Set to true only when you are ready to perform replacements
 
+  # ---------------------------------------------------------------------------
+  # Experimental: Document API dbName update
+  # ---------------------------------------------------------------------------
+  # The Tableau REST API cannot update dbName via the connection endpoint
+  # (returns 400 for all tested connection types). Setting use_document_api: true
+  # enables an additional pass that updates dbName by downloading the .tdsx file,
+  # modifying the XML via the unofficial tableaudocumentapi library, and
+  # re-publishing the datasource.
+  #
+  # Prerequisites:
+  #   pip install -r requirements-docapi.txt
+  #
+  # IMPORTANT CAVEATS:
+  #   - tableaudocumentapi is unofficial and unsupported (last release: Nov 2022).
+  #   - Re-publishing is more disruptive than a REST API connection update:
+  #     the datasource may briefly go offline and subscriptions or permissions
+  #     may be reset in some Tableau configurations.
+  #   - Always test in a non-production environment first.
+  #   - Only set this to true if you need dbName changed AND have tested the flow.
+  #
+  # Default: false (the Document API pass does not run)
+  use_document_api: false
+
   # --- SAP HANA ---
   # SAP HANA default port: 3<instance>15, e.g. 30015 for instance 00
   # NOTE: new_database_name is left "" because the Tableau REST API connection

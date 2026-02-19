@@ -1,0 +1,13 @@
+# Optional dependency for the Document API dbName update feature
+#
+# This file is separate from requirements.txt because tableaudocumentapi is
+# an unofficial, unsupported library (last release: v0.11, November 2022).
+# The main tool works without it; only install this if you need the
+# experimental --replace-dbname-via-docapi feature.
+#
+# Install:
+#   pip install -r requirements-docapi.txt
+#
+# See: https://github.com/tableau/document-api-python
+
+tableaudocumentapi>=0.11

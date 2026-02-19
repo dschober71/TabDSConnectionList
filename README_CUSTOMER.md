@@ -144,7 +144,10 @@ The tool updates Tableau data source connections by calling the **Tableau REST A
 | Database password | ✅ Yes | Works when `embed_password` is also set |
 | Embed password flag | ✅ Yes | Set to `~` (null) in config to leave it unchanged |
 
-**What to do if `dbName` needs to change:** The database name inside the datasource file cannot be changed via the REST API. For those datasources, the change must be made manually in Tableau Desktop: open the datasource, edit the connection, update the database name, and republish.
+**What to do if `dbName` needs to change:** The database name inside the datasource file cannot be changed via the REST API. There are two options:
+
+- **Manual approach (recommended for most users):** Open the datasource in Tableau Desktop, edit the connection, update the database name, and republish. This is the safest method.
+- **Experimental automated approach:** The `feature/document-api-dbname` branch of this tool includes an optional second pass that can update the database name by downloading the datasource file, modifying it, and re-publishing it. This uses an unofficial Tableau library and has additional risks — see [README.md](README.md) for details. Only use this if you are comfortable with the technical caveats.
 
 ---
 

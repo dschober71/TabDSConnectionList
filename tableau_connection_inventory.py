@@ -35,6 +35,11 @@ python tableau_connection_inventory.py --config config.yaml --replace --backup-m
 
 # Phase 2 legacy manifest-based update
 python tableau_connection_inventory.py --config config.yaml --update-connections connections_update.yaml
+
+# Phase 2 with Document API dbName update (experimental – requires tableaudocumentapi)
+# Set replace.use_document_api: true in config.yaml and install requirements-docapi.txt first.
+# This is an additional pass that runs after the REST API replacement.
+python tableau_connection_inventory.py --config config.yaml --replace
 """
 
 from __future__ import annotations
@@ -52,6 +57,19 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 import requests
 import yaml
+
+# ---------------------------------------------------------------------------
+# Optional dependency: Tableau Document API
+# ---------------------------------------------------------------------------
+# tableaudocumentapi is an unofficial, unsupported library.
+# It is only imported when replace.use_document_api is true in config.yaml.
+# Install via:  pip install -r requirements-docapi.txt
+# ---------------------------------------------------------------------------
+try:
+    import tableaudocumentapi  # noqa: F401  (availability check only)
+    _DOCAPI_AVAILABLE = True
+except ImportError:
+    _DOCAPI_AVAILABLE = False
 
 # ---------------------------------------------------------------------------
 # Data classes
@@ -122,6 +140,8 @@ class Config:
     # --- Replace ---
     replace_enabled: bool
     replace_rules: Dict[str, ReplaceRule]   # keyed by connection_type, e.g. "saphana"
+    # --- Document API (experimental, opt-in) ---
+    use_document_api: bool   # If True, update dbName via Document API after REST API replace
     # --- Backup ---
     backup_enabled: bool
     backup_dir: str
@@ -200,6 +220,7 @@ def load_config(config_path: str) -> Config:
         log_level=out.get("log_level", "INFO").upper(),
         replace_enabled=bool(rep.get("enabled", False)),
         replace_rules=replace_rules,
+        use_document_api=bool(rep.get("use_document_api", False)),
         backup_enabled=bool(bak.get("enabled", True)),
         backup_dir=str(bak.get("backup_dir", "./tableau_backup")),
         backup_download_tdsx=bool(bak.get("download_tdsx", True)),
@@ -483,6 +504,20 @@ class TableauClient:
         self.logger.info("Found %d published datasource(s).", len(items))
         return items
 
+    def get_datasource_metadata(self, datasource_id: str) -> Dict[str, Any]:
+        """Return metadata for a single published datasource.
+
+        Args:
+            datasource_id: LUID of the datasource.
+
+        Returns:
+            Datasource dict (may include ``project``, ``name``, ``webpageUrl``, etc.).
+        """
+        url = f"{self._base}/sites/{self.site_id_internal}/datasources/{datasource_id}"
+        self.logger.debug("Fetching metadata for datasource %s", datasource_id)
+        data = self._request("GET", url)
+        return data.get("datasource", {})
+
     def get_datasource_connections(self, datasource_id: str) -> List[Dict[str, Any]]:
         """Return connection details for a single published datasource."""
         url = f"{self._base}/sites/{self.site_id_internal}/datasources/{datasource_id}/connections"
@@ -514,6 +549,199 @@ class TableauClient:
                     fh.write(chunk)
                     bytes_written += len(chunk)
         return bytes_written
+
+    # ------------------------------------------------------------------
+    # Document API – dbName update (experimental, opt-in)
+    # ------------------------------------------------------------------
+
+    def publish_datasource(
+        self,
+        datasource_id: str,
+        tdsx_path: Path,
+        project_id: str,
+        datasource_name: str,
+    ) -> Dict[str, Any]:
+        """Re-publish a modified .tdsx file to overwrite an existing datasource.
+
+        Uses the Tableau REST API ``PUT /datasources/{id}`` (overwrite mode)
+        rather than creating a new datasource.
+
+        Args:
+            datasource_id:   LUID of the existing datasource to overwrite.
+            tdsx_path:       Local path to the modified .tdsx file to upload.
+            project_id:      LUID of the project the datasource lives in.
+            datasource_name: Display name of the datasource.
+
+        Returns:
+            Parsed JSON response from the API.
+
+        Raises:
+            requests.HTTPError: On API errors.
+        """
+        url = (
+            f"{self._base}/sites/{self.site_id_internal}"
+            f"/datasources/{datasource_id}?overwrite=true"
+        )
+
+        xml_payload = (
+            f'<tsRequest>'
+            f'<datasource name="{datasource_name}">'
+            f'<project id="{project_id}"/>'
+            f'</datasource>'
+            f'</tsRequest>'
+        )
+
+        with tdsx_path.open("rb") as tdsx_fh:
+            files = {
+                "request_payload": (None, xml_payload, "text/xml"),
+                "file": (tdsx_path.name, tdsx_fh, "application/octet-stream"),
+            }
+            # Multipart upload – let requests set Content-Type with boundary.
+            # Remove the JSON Content-Type header for this call only.
+            old_ct = self.session.headers.pop("Content-Type", None)
+            try:
+                resp = self.session.put(
+                    url,
+                    files=files,
+                    timeout=max(self.config.request_timeout * 4, 120),
+                )
+            finally:
+                if old_ct is not None:
+                    self.session.headers["Content-Type"] = old_ct
+
+        if not resp.ok:
+            try:
+                err_body = resp.json()
+                err_detail = err_body.get("error", {}).get("detail", "")
+                err_code   = err_body.get("error", {}).get("code", "")
+                self.logger.debug(
+                    "Publish error %d – code=%s detail=%s", resp.status_code, err_code, err_detail
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            resp.raise_for_status()
+
+        if resp.status_code == 204 or not resp.content:
+            return {}
+        return resp.json()
+
+    def update_database_name_via_document_api(
+        self,
+        datasource_id: str,
+        datasource_name: str,
+        project_id: str,
+        new_database_name: str,
+        work_dir: Path,
+        logger: logging.Logger,
+    ) -> bool:
+        """Update the database name inside a datasource file using the Document API.
+
+        This is an experimental workaround for the Tableau REST API limitation
+        that prevents updating ``dbName`` via the connection endpoint. The flow is:
+
+        1. Download the current ``.tdsx`` file from Tableau.
+        2. Parse the XML inside the ``.tdsx`` using ``tableaudocumentapi``.
+        3. Set the new database name on every connection found in the file.
+        4. Save the modified ``.tdsx`` to a temporary path.
+        5. Re-publish the modified ``.tdsx`` to Tableau (overwrite).
+
+        .. warning::
+            Re-publishing a datasource is more disruptive than a simple
+            connection update. It may briefly make the datasource unavailable
+            and could reset associated permissions or subscriptions in some
+            Tableau configurations. Test on a non-production environment first.
+
+        .. note::
+            ``tableaudocumentapi`` is an unofficial, unsupported library.
+            It must be installed separately via ``requirements-docapi.txt``.
+            This method raises ``ImportError`` if it is not installed.
+
+        Args:
+            datasource_id:    LUID of the datasource to update.
+            datasource_name:  Display name (used for the publish XML payload).
+            project_id:       LUID of the project the datasource belongs to.
+            new_database_name: The new database name to write into the file.
+            work_dir:         Local directory used for temporary files.
+            logger:           Logger instance.
+
+        Returns:
+            True if the operation succeeded; False on any error.
+        """
+        if not _DOCAPI_AVAILABLE:
+            raise ImportError(
+                "tableaudocumentapi is not installed. "
+                "Run:  pip install -r requirements-docapi.txt"
+            )
+
+        # Import here (not at module level) so the rest of the tool works
+        # even when the library is not installed.
+        from tableaudocumentapi import Datasource as TDSDatasource  # noqa: PLC0415
+
+        safe_name = "".join(c if c.isalnum() or c in "-_." else "_" for c in datasource_name)
+        original_path = work_dir / f"{safe_name}_{datasource_id[:8]}_original.tdsx"
+        modified_path = work_dir / f"{safe_name}_{datasource_id[:8]}_modified.tdsx"
+
+        # --- Step 1: Download ---
+        logger.debug("DocAPI: downloading datasource %s …", datasource_id)
+        try:
+            size = self.download_datasource(datasource_id, original_path)
+            logger.debug("DocAPI: downloaded %.1f KB → %s", size / 1024, original_path)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("DocAPI: failed to download datasource '%s': %s", datasource_name, exc)
+            return False
+
+        # --- Step 2 & 3: Parse and update dbName ---
+        logger.debug("DocAPI: parsing %s …", original_path)
+        try:
+            tds = TDSDatasource.from_file(str(original_path))
+            updated_count = 0
+            for conn in tds.connections:
+                old_db = getattr(conn, "dbname", "(none)")
+                conn.dbname = new_database_name
+                logger.debug(
+                    "DocAPI:   connection dbname: '%s' → '%s'", old_db, new_database_name
+                )
+                updated_count += 1
+
+            if updated_count == 0:
+                logger.warning(
+                    "DocAPI: no connections found in '%s' – nothing to update.", datasource_name
+                )
+                return False
+
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "DocAPI: failed to parse/modify '%s': %s", datasource_name, exc
+            )
+            return False
+
+        # --- Step 4: Save modified .tdsx ---
+        logger.debug("DocAPI: saving modified file → %s", modified_path)
+        try:
+            tds.save_as(str(modified_path))
+        except Exception as exc:  # noqa: BLE001
+            logger.error("DocAPI: failed to save modified file: %s", exc)
+            return False
+
+        # --- Step 5: Re-publish ---
+        logger.debug("DocAPI: re-publishing to Tableau …")
+        try:
+            self.publish_datasource(
+                datasource_id=datasource_id,
+                tdsx_path=modified_path,
+                project_id=project_id,
+                datasource_name=datasource_name,
+            )
+            logger.info(
+                "DocAPI: successfully updated dbName to '%s' on '%s'",
+                new_database_name, datasource_name,
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.error(
+                "DocAPI: failed to re-publish '%s': %s", datasource_name, exc
+            )
+            return False
 
     # ------------------------------------------------------------------
     # Workbook queries
@@ -1266,8 +1494,145 @@ def run_replace(
         success + 1, failed, total,
     )
 
-    # ---- 7. Regenerate report ----
+    # ---- 7. Document API second pass (optional, experimental) ----
+    if config.use_document_api and rule.new_database_name:
+        _run_docapi_dbname_pass(
+            client=client,
+            records=ds_records,        # full list including test datasource
+            rule=rule,
+            backup_dir=backup_dir,
+            logger=logger,
+        )
+    elif config.use_document_api and not rule.new_database_name:
+        logger.info(
+            "Document API pass skipped: use_document_api is true but "
+            "new_database_name is empty – nothing to update."
+        )
+
+    # ---- 8. Regenerate report ----
     _regenerate_report(client, config, logger, label="post-replacement")
+
+
+def _run_docapi_dbname_pass(
+    client: TableauClient,
+    records: List[ConnectionRecord],
+    rule: ReplaceRule,
+    backup_dir: Path,
+    logger: logging.Logger,
+) -> None:
+    """Experimental second pass: update dbName inside .tdsx files via Document API.
+
+    This runs after the REST API replacement and handles the ``dbName`` field
+    that the Tableau REST API connection endpoint cannot update.
+
+    .. warning::
+        Re-publishing a datasource is more disruptive than a REST API connection
+        update. It may briefly take the datasource offline and can reset
+        subscriptions or permissions in some Tableau configurations.
+        Always test in a non-production environment first.
+
+    Args:
+        client:     Authenticated TableauClient.
+        records:    Published datasource ConnectionRecord list (all, incl. test).
+        rule:       Replace rule containing new_database_name.
+        backup_dir: Backup folder to use as working directory for temp files.
+        logger:     Logger instance.
+    """
+    if not _DOCAPI_AVAILABLE:
+        print(
+            "\n[WARNING] Document API pass requested but tableaudocumentapi is not installed.\n"
+            "Run:  pip install -r requirements-docapi.txt  and re-run with --replace.\n"
+        )
+        logger.warning(
+            "Document API pass skipped: tableaudocumentapi not installed."
+        )
+        return
+
+    # De-duplicate to one record per datasource
+    seen: set = set()
+    unique_ds = [
+        r for r in records
+        if r.asset_type == "datasource" and r.asset_id not in seen and not seen.add(r.asset_id)  # type: ignore[func-returns-value]
+    ]
+
+    print()
+    print("=" * 72)
+    _print_bold("DOCUMENT API PASS  –  Updating dbName inside .tdsx files")
+    print("=" * 72)
+    print()
+    _print_bold(
+        "⚠️  WARNING: This step re-publishes each datasource.\n"
+        "   Re-publishing may briefly take the datasource offline and\n"
+        "   can reset subscriptions or permissions in some configurations.\n"
+        "   Proceed only if you have tested this in a non-production environment.\n"
+    )
+    print(
+        f"  New database name : {rule.new_database_name}\n"
+        f"  Datasources       : {len(unique_ds)}\n"
+        f"  Working directory : {backup_dir}\n"
+    )
+
+    proceed = input(
+        f"Proceed with Document API dbName update for {len(unique_ds)} datasource(s)? [yes/NO]: "
+    ).strip().lower()
+
+    if proceed != "yes":
+        print("\nDocument API pass aborted. No dbName changes were made.")
+        logger.info("User declined Document API pass.")
+        return
+
+    work_dir = backup_dir / "docapi_workfiles"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    success = 0
+    failed  = 0
+
+    for r in unique_ds:
+        # Fetch the project ID for the republish call
+        try:
+            meta = client.get_datasource_metadata(r.asset_id)
+            project_id = meta.get("project", {}).get("id", "")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "DocAPI: Could not fetch metadata for '%s' (%s): %s – skipping.",
+                r.asset_name, r.asset_id, exc,
+            )
+            print(f"  ✗  {r.asset_name}  ({r.asset_id[:8]}…)  ERROR (metadata): {exc}")
+            failed += 1
+            continue
+
+        if not project_id:
+            logger.warning(
+                "DocAPI: Could not determine project ID for '%s' – skipping.", r.asset_name
+            )
+            print(f"  ✗  {r.asset_name}  ({r.asset_id[:8]}…)  ERROR: project ID unknown")
+            failed += 1
+            continue
+
+        ok = client.update_database_name_via_document_api(
+            datasource_id=r.asset_id,
+            datasource_name=r.asset_name,
+            project_id=project_id,
+            new_database_name=rule.new_database_name,
+            work_dir=work_dir,
+            logger=logger,
+        )
+        if ok:
+            success += 1
+            print(f"  ✓  {r.asset_name}  ({r.asset_id[:8]}…)  dbName → '{rule.new_database_name}'")
+        else:
+            failed += 1
+            print(f"  ✗  {r.asset_name}  ({r.asset_id[:8]}…)  FAILED – check log for details")
+
+    print()
+    _print_bold(
+        f"Document API pass complete: {success} succeeded, {failed} failed."
+    )
+    if failed:
+        print(f"[WARNING] {failed} datasource(s) failed. Check the log and the backup at: {backup_dir}")
+    logger.info(
+        "Document API pass done: %d succeeded, %d failed.", success, failed
+    )
 
 
 def _regenerate_report(
